@@ -45,12 +45,28 @@ export const isVercel = () => Boolean(process.env.VERCEL)
 export const dataDir = () => path.resolve(ROOT, process.env.DATA_DIR || 'data')
 
 /**
- * Where the SQLite database lives: Turso (hosted SQLite) when TURSO_DATABASE_URL is set,
- * which is what the Vercel deployment uses; otherwise a file in DATA_DIR on this computer.
+ * The Turso database from the environment: TURSO_DATABASE_URL + TURSO_AUTH_TOKEN (the integration's
+ * default names), or the same with a custom prefix chosen in Vercel's "Connect" dialog
+ * (e.g. STORAGE_URL + STORAGE_AUTH_TOKEN): any *_URL holding a libsql:// address.
+ */
+export function tursoFromEnv(env = process.env) {
+  if (env.TURSO_DATABASE_URL) return { url: env.TURSO_DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN || undefined }
+  const urlKey = Object.keys(env)
+    .sort()
+    .find((k) => /_URL$/.test(k) && /^libsql:\/\//i.test(String(env[k] || '').trim()))
+  if (!urlKey) return null
+  const base = urlKey.slice(0, -'_URL'.length)
+  const tokenKey = [`${base}_AUTH_TOKEN`, `${base}_TOKEN`, `${base.replace(/_DATABASE$/, '')}_AUTH_TOKEN`, 'TURSO_AUTH_TOKEN'].find((k) => env[k])
+  return { url: String(env[urlKey]).trim(), authToken: tokenKey ? env[tokenKey] : undefined }
+}
+
+/**
+ * Where the SQLite database lives: Turso (hosted SQLite) when its address is set, which is what
+ * the Vercel deployment uses; otherwise a file in DATA_DIR on this computer.
  */
 export function databaseConfig() {
-  const url = process.env.TURSO_DATABASE_URL
-  if (url) return { url, authToken: process.env.TURSO_AUTH_TOKEN || undefined, label: url.replace(/[?#].*$/, ''), remote: true }
+  const turso = tursoFromEnv()
+  if (turso) return { ...turso, label: turso.url.replace(/[?#].*$/, ''), remote: true }
   const file = path.join(dataDir(), 'job-tracker.db')
   return { url: pathToFileURL(file).href, file, label: path.relative(ROOT, file), remote: false }
 }

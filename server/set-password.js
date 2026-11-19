@@ -81,8 +81,9 @@ async function main() {
   const database = databaseConfig()
   if (envFileChosen() && !database.remote) {
     throw new Error(
-      `TURSO_DATABASE_URL is not in ${path.relative(ROOT, file)}.\n` +
-        'Pull your Vercel settings first: npx vercel env pull .env.production.local --environment=production',
+      `No Turso database address (TURSO_DATABASE_URL or another *_URL starting with libsql://) is in ${path.relative(ROOT, file)}.\n` +
+        'Pull your Vercel settings first: npx vercel env pull .env.production.local --environment=production\n' +
+        '(If the Turso variables were marked Sensitive in Vercel, they stay hidden: turn that off, or copy them from turso.tech.)',
     )
   }
 

@@ -9,7 +9,7 @@ import path from 'node:path'
 import { hash } from '@node-rs/argon2'
 import express from 'express'
 import { createApp, createMisconfiguredApp, privateFileGuard } from './app.js'
-import { parseTrustProxy, readEnvFile } from './config.js'
+import { parseTrustProxy, readEnvFile, tursoFromEnv } from './config.js'
 import { openDatabase } from './db.js'
 import { hashPassword, needsRehash, passwordProblem, verifyPassword } from './password.js'
 import { jobsCsv } from '../src/lib/io.js'
@@ -117,6 +117,15 @@ test('.env reader ignores inline comments and quotes; TRUST_PROXY parsing', () =
   assert.equal(parseTrustProxy('FALSE'), false)
   assert.equal(parseTrustProxy('1'), 1)
   assert.equal(parseTrustProxy('loopback'), 'loopback')
+})
+
+test('Turso settings are found under the default names or a custom Vercel prefix', () => {
+  const url = 'libsql://job-tracker-me.aws-us-east-1.turso.io'
+  assert.deepEqual(tursoFromEnv({ TURSO_DATABASE_URL: url, TURSO_AUTH_TOKEN: 't1' }), { url, authToken: 't1' })
+  assert.deepEqual(tursoFromEnv({ STORAGE_URL: url, STORAGE_AUTH_TOKEN: 't2', OTHER_URL: 'https://x' }), { url, authToken: 't2' })
+  assert.deepEqual(tursoFromEnv({ STORAGE_TURSO_DATABASE_URL: url, STORAGE_TURSO_AUTH_TOKEN: 't3' }), { url, authToken: 't3' })
+  assert.deepEqual(tursoFromEnv({ MYDB_URL: ` ${url} `, MYDB_TOKEN: 't4' }), { url, authToken: 't4' })
+  assert.equal(tursoFromEnv({ DATABASE_URL: 'postgres://x', SOME_URL: 'https://example.com' }), null)
 })
 
 test('no account yet: the app asks for setup; browser setup is off without a token', async (t) => {
@@ -393,7 +402,7 @@ test('set-password command: creates the pepper in .env and the account in the SQ
     writeFileSync(path.join(dir, 'vercel.env'), 'SOMETHING=else\n')
     const noRemote = run(`${EMAIL}\n${PASSWORD}\n`, [`--env=${path.join(dir, 'vercel.env')}`])
     assert.notEqual(noRemote.status, 0)
-    assert.match(noRemote.stderr, /TURSO_DATABASE_URL is not in/)
+    assert.match(noRemote.stderr, /No Turso database address/)
   } finally {
     removeDir(dir)
   }
