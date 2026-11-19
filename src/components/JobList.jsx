@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { cls, formatDate, formatDateTime, relativeTime, safeHref } from '../lib/format.js'
 import { getReferrer, referrerLabel } from '../lib/referrer.js'
 import { Icon } from './Icon.jsx'
 import { ReferrerLink } from './Referrer.jsx'
-import { StatusSelect } from './Status.jsx'
+import { StatusChip, StatusSelect } from './Status.jsx'
 
 const byText = (a, b) => (a || '').localeCompare(b || '', undefined, { sensitivity: 'base' })
 const newestFirst = (key) => (a, b) => (b[key] || '').localeCompare(a[key] || '')
@@ -26,15 +26,34 @@ function readSortPref() {
   }
 }
 
-export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onOpen, onStatusChange, onDelete, onAdd }) {
+/**
+ * The jobs table (cards on phones) with search, sort and the status filter.
+ * readOnly: someone else's page. Statuses show as chips and nothing can be added, edited or deleted;
+ * `owner` (e.g. "Bob Smith") is named in the empty state. onOpen, onStatusChange, onDelete and onAdd
+ * are not used then.
+ */
+export function JobList({
+  jobs,
+  statuses,
+  statusById,
+  filter,
+  onClearFilter,
+  onOpen,
+  onStatusChange,
+  onDelete,
+  onAdd,
+  readOnly = false,
+  owner = '',
+}) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSortPref)
+  const titleId = useId()
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
     return jobs
       .filter((j) => filter === 'all' || j.status === filter)
-      .filter((j) => !q || SEARCH_FIELDS.some((k) => (j[k] || '').toLowerCase().includes(q)))
+      .filter((j) => !q || SEARCH_FIELDS.some((k) => String(j[k] || '').toLowerCase().includes(q)))
       .sort(SORTS[sort].compare)
   }, [jobs, filter, query, sort])
 
@@ -48,9 +67,9 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
   }
 
   return (
-    <section className="card jobs" aria-labelledby="jobs-title">
+    <section className="card jobs" aria-labelledby={titleId}>
       <div className="jobs-toolbar">
-        <h2 id="jobs-title">
+        <h2 id={titleId}>
           Jobs{' '}
           <span className="muted">
             {visible.length}
@@ -70,7 +89,7 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search company, role, notes…"
+              placeholder={readOnly ? 'Search company, role, referrer…' : 'Search company, role, notes…'}
               aria-label="Search jobs"
             />
           </div>
@@ -85,14 +104,20 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
       </div>
 
       {jobs.length === 0 ? (
-        <div className="empty">
-          <p>
-            <strong>No jobs yet.</strong> Add the first opening you've applied to or are planning to.
-          </p>
-          <button type="button" className="btn btn-primary" onClick={onAdd}>
-            <Icon name="plus" /> Add job
-          </button>
-        </div>
+        readOnly ? (
+          <div className="empty">
+            <p>{owner ? `${owner} hasn't added any jobs yet.` : 'No jobs yet.'}</p>
+          </div>
+        ) : (
+          <div className="empty">
+            <p>
+              <strong>No jobs yet.</strong> Add the first opening you've applied to or are planning to.
+            </p>
+            <button type="button" className="btn btn-primary" onClick={onAdd}>
+              <Icon name="plus" /> Add job
+            </button>
+          </div>
+        )
       ) : visible.length === 0 ? (
         <div className="empty">
           <p>
@@ -128,9 +153,13 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
               return (
                 <tr key={job.id}>
                   <td className="cell-role">
-                    <button type="button" className="link-btn" onClick={() => onOpen(job)}>
-                      {job.role || 'Untitled role'}
-                    </button>
+                    {readOnly ? (
+                      <span className="role-title">{job.role || 'Untitled role'}</span>
+                    ) : (
+                      <button type="button" className="link-btn" onClick={() => onOpen(job)}>
+                        {job.role || 'Untitled role'}
+                      </button>
+                    )}
                     <div className="company">
                       {job.company}
                       {job.location && <span className="muted"> · {job.location}</span>}
@@ -140,7 +169,11 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
                     {job.jobId || <span className="muted">—</span>}
                   </td>
                   <td className="cell-status">
-                    <StatusSelect value={job.status} statuses={statuses} onChange={(id) => onStatusChange(job.id, id)} label={`Status of ${name}`} />
+                    {readOnly ? (
+                      <StatusChip status={statusById.get(job.status)} />
+                    ) : (
+                      <StatusSelect value={job.status} statuses={statuses} onChange={(id) => onStatusChange(job.id, id)} label={`Status of ${name}`} />
+                    )}
                   </td>
                   <td className={cls('cell-meta cell-referrer', !hasReferrer && 'is-empty')} data-label="Referred by">
                     {hasReferrer ? <ReferrerLink referrer={referrer} /> : <span className="muted">—</span>}
@@ -157,12 +190,16 @@ export function JobList({ jobs, statuses, statusById, filter, onClearFilter, onO
                         <Icon name="external" />
                       </a>
                     )}
-                    <button type="button" className="icon-btn" onClick={() => onOpen(job)} aria-label={`Edit ${name}`} title="Edit">
-                      <Icon name="edit" />
-                    </button>
-                    <button type="button" className="icon-btn danger" onClick={() => onDelete(job)} aria-label={`Delete ${name}`} title="Delete">
-                      <Icon name="trash" />
-                    </button>
+                    {!readOnly && (
+                      <>
+                        <button type="button" className="icon-btn" onClick={() => onOpen(job)} aria-label={`Edit ${name}`} title="Edit">
+                          <Icon name="edit" />
+                        </button>
+                        <button type="button" className="icon-btn danger" onClick={() => onDelete(job)} aria-label={`Delete ${name}`} title="Delete">
+                          <Icon name="trash" />
+                        </button>
+                      </>
+                    )}
                   </td>
                 </tr>
               )

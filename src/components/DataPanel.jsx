@@ -40,7 +40,15 @@ export function DataPanel({ user, jobs, statuses, statusById, onImport, onClose 
     <Modal title="Backup & data" onClose={onClose}>
       <div className="storage-note">
         <Icon name="server" size={20} />
-        {user.hosted ? (
+        {user.role !== 'admin' ? (
+          <div>
+            <strong>Stored on the Job Tracker server</strong>
+            <p>
+              Signed in as {user.email}. Only you, and friends whose requests you accept, can see your jobs. You can
+              export a copy below at any time.
+            </p>
+          </div>
+        ) : user.hosted ? (
           <div>
             <strong>Stored in your Turso database</strong>
             <p>

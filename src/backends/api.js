@@ -11,16 +11,27 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch(path, { method = 'GET', body } = {}) {
+/**
+ * userId: the account this request is meant for. Every tab shares one sign-in cookie, so if another
+ * tab has since signed in as someone else, the server refuses the request instead of applying it
+ * to the wrong account.
+ * signal: an AbortSignal; once aborted, the request rejects with the browser's AbortError.
+ */
+export async function apiFetch(path, { method = 'GET', body, userId, signal } = {}) {
+  const headers = {}
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (userId !== undefined) headers['X-Job-Tracker-User'] = String(userId)
   let res
   try {
     res = await fetch(path, {
       method,
       credentials: 'same-origin',
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     })
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err
     throw new ApiError("Can't reach the Job Tracker server. Is it still running?", 0)
   }
   const text = res.status === 204 ? '' : await res.text().catch(() => '')
@@ -42,7 +53,22 @@ export async function apiFetch(path, { method = 'GET', body } = {}) {
   return data
 }
 
-export function createApiBackend({ onUnauthorized }) {
+/**
+ * apiFetch for one signed-in person's requests: a 401 (session ended) or a 409 "accountChanged"
+ * (another tab signed in as someone else) both end this tab's session.
+ */
+export function authedFetch(onUnauthorized, userId) {
+  return async (path, options = {}) => {
+    try {
+      return await apiFetch(path, { ...options, userId })
+    } catch (err) {
+      if (err.status === 401 || (err.status === 409 && err.data?.accountChanged)) onUnauthorized()
+      throw err
+    }
+  }
+}
+
+export function createApiBackend({ onUnauthorized, userId }) {
   let confirmed = null // latest state from the server
   const pending = [] // changes sent but not yet confirmed, shown optimistically
   const listeners = new Set()
@@ -58,14 +84,7 @@ export function createApiBackend({ onUnauthorized }) {
     confirmed = state
     return true
   }
-  const call = async (path, options) => {
-    try {
-      return await apiFetch(path, options)
-    } catch (err) {
-      if (err.status === 401) onUnauthorized()
-      throw err
-    }
-  }
+  const call = authedFetch(onUnauthorized, userId)
   // A full read is always the truth, even if its revision went down (e.g. the database was restored).
   const refresh = async () => {
     confirmed = await call('/api/data')

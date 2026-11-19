@@ -1,9 +1,12 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
 import { sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
-import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, verifyPassword } from './password.js'
+import { USERNAME_CHANGES_PER_YEAR, nameProblem, normalizeName, normalizeUsername, usernameProblem } from '../src/lib/username.js'
+import { createUsernameIndex } from './bloom.js'
+import { pepperFingerprint } from './config.js'
+import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
 
 export const SESSION_COOKIE = 'jt_session'
 export const SESSION_DAYS = 14
@@ -12,6 +15,7 @@ const SESSION_MS = SESSION_DAYS * 24 * 60 * 60 * 1000
 const MAX_ITEMS_PER_WRITE = 5000
 const MAX_STATUSES = 100
 const MAX_CONCURRENT_HASHES = 4
+const MINUTE = 60 * 1000
 
 export const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -35,16 +39,19 @@ export const CSP = [
 ].join('; ')
 
 class HttpError extends Error {
-  constructor(status, message) {
+  /** extra: more fields for the JSON reply, e.g. { field: 'username', suggestions: [...] } */
+  constructor(status, message, extra = null) {
     super(message)
     this.status = status
+    this.extra = extra
   }
 }
 
 const sha256 = (value) => createHash('sha256').update(value).digest()
 const tokenHash = (token) => sha256(token).toString('hex')
-const normalizeEmail = (email) => String(email).normalize('NFKC').trim().toLowerCase()
-const sameEmail = (a, b) => timingSafeEqual(sha256(normalizeEmail(a)), sha256(normalizeEmail(b)))
+/** Emails are compared and stored in one form: Unicode-normalised, trimmed, lower case. */
+export const normalizeEmail = (email) => String(email ?? '').normalize('NFKC').trim().toLowerCase()
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 function parseCookies(header = '') {
   const cookies = {}
@@ -58,14 +65,9 @@ function parseCookies(header = '') {
 }
 
 function sessionCookie(value, maxAgeSeconds, secure) {
-  return [
-    `${SESSION_COOKIE}=${value}`,
-    'Path=/api',
-    'HttpOnly',
-    'SameSite=Strict',
-    `Max-Age=${maxAgeSeconds}`,
-    secure ? 'Secure' : '',
-  ].filter(Boolean).join('; ')
+  return [`${SESSION_COOKIE}=${value}`, 'Path=/api', 'HttpOnly', 'SameSite=Strict', `Max-Age=${maxAgeSeconds}`, secure ? 'Secure' : '']
+    .filter(Boolean)
+    .join('; ')
 }
 
 /** Host name from a Host header, without the port ("[::1]:5173" -> "[::1]"). */
@@ -89,7 +91,10 @@ function sameOriginJsonOnly(req, res, next) {
     }
     if (host !== req.get('host')) throw new HttpError(403, 'Cross-site requests are not allowed.')
   }
-  if (!req.is('application/json')) throw new HttpError(415, 'Requests must be JSON.')
+  // Anything with content must be JSON (HTML forms can't send that cross-site). A bare request with
+  // no content at all, e.g. DELETE /api/admin/users/5, is fine.
+  const hasContent = Number(req.get('content-length') || 0) > 0 || req.get('transfer-encoding') || req.get('content-type')
+  if (hasContent && !req.is('application/json')) throw new HttpError(415, 'Requests must be JSON.')
   next()
 }
 
@@ -106,15 +111,42 @@ function parseChanges(body) {
 
   let cleanStatuses
   if (statuses !== undefined) {
-    if (!Array.isArray(statuses) || !statuses.length || statuses.length > MAX_STATUSES) {
-      throw new HttpError(400, 'Invalid status list.')
-    }
+    if (!Array.isArray(statuses) || !statuses.length || statuses.length > MAX_STATUSES) throw new HttpError(400, 'Invalid status list.')
     cleanStatuses = statuses.map(sanitizeStatus)
     if (cleanStatuses.some((s) => !s) || new Set(cleanStatuses.map((s) => s.id)).size !== cleanStatuses.length) {
       throw new HttpError(400, 'Invalid status list.')
     }
   }
   return { upsert: jobs, remove, statuses: cleanStatuses }
+}
+
+function readEmail(value) {
+  if (typeof value !== 'string') throw new HttpError(400, 'Enter an email address.')
+  const email = normalizeEmail(value)
+  if (!EMAIL.test(email) || email.length > 254) throw new HttpError(400, 'That does not look like an email address.')
+  return email
+}
+
+function readUserId(value) {
+  const id = Number(value)
+  if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'Invalid user.')
+  return id
+}
+
+function readUsername(value) {
+  if (typeof value !== 'string') throw new HttpError(400, 'Choose a username.', { field: 'username' })
+  const username = normalizeUsername(value)
+  const problem = usernameProblem(username)
+  if (problem) throw new HttpError(400, problem, { field: 'username' })
+  return username
+}
+
+function readName(value) {
+  if (typeof value !== 'string') throw new HttpError(400, 'Enter your name.', { field: 'name' })
+  const name = normalizeName(value)
+  const problem = nameProblem(name)
+  if (problem) throw new HttpError(400, problem, { field: 'name' })
+  return name
 }
 
 function apiErrorHandler(err, req, res, next) {
@@ -125,7 +157,7 @@ function apiErrorHandler(err, req, res, next) {
   if (err instanceof HttpError) message = err.message
   else if (status === 413) message = 'That is too much data for one request.'
   else if (status < 500) message = 'Invalid request.'
-  res.status(status).json({ error: message })
+  res.status(status).json({ error: message, ...(err instanceof HttpError && err.extra ? err.extra : {}) })
 }
 
 /**
@@ -135,6 +167,7 @@ function apiErrorHandler(err, req, res, next) {
  *
  * allowedHosts: host names to answer (blocks DNS rebinding against a server on this computer),
  * or null to skip the check (Vercel only routes requests for the project's own domains).
+ * setupToken: lets the first admin be created in the browser with a private link (#setup=...).
  */
 export function createApp({
   repo,
@@ -145,9 +178,18 @@ export function createApp({
   allowedHosts = LOOPBACK_HOSTS,
   hosted = false,
   setupToken = null,
-  loginLimit = { windowMs: 15 * 60 * 1000, perIp: 5 },
+  limits = {},
   now = () => Date.now(),
 }) {
+  const limit = {
+    login: { windowMs: 15 * MINUTE, max: 5 }, // failed sign-ins per address
+    signup: { windowMs: 60 * MINUTE, max: 5 }, // new accounts per address
+    request: { windowMs: 60 * MINUTE, max: 30 }, // follow requests per user
+    people: { windowMs: 10 * MINUTE, max: 300 }, // searches and profile views per user
+    password: { windowMs: 15 * MINUTE, max: 5 }, // wrong current passwords per user
+    usernameCheck: { windowMs: 10 * MINUTE, max: 200 }, // username availability checks per address
+    ...limits,
+  }
   const app = express()
   app.disable('x-powered-by')
   if (trustProxy) app.set('trust proxy', trustProxy)
@@ -168,9 +210,90 @@ export function createApp({
 
   const isSecure = (req) => secureCookies || req.secure
   const tokenOf = (req) => parseCookies(req.headers.cookie)[SESSION_COOKIE] || ''
-  const signedIn = async (req) => {
+  const currentUser = async (req) => {
     const token = tokenOf(req)
-    return token.length >= 32 && token.length <= 128 && repo.sessionValid(tokenHash(token), now())
+    if (token.length < 32 || token.length > 128) return null
+    return repo.sessionUser(tokenHash(token), now())
+  }
+  const signupsOpen = async () => (await repo.getSetting('signupsOpen', 'true')) === 'true'
+  const publicUser = (u) => ({
+    id: u.id, email: u.email, name: u.name, username: u.username, role: u.role, mustChangePassword: u.mustChangePassword, createdAt: u.createdAt,
+  })
+  const usernames = createUsernameIndex(repo)
+  /** 409 for a taken username, with free suggestions. */
+  const usernameTaken = async (username) =>
+    new HttpError(409, `@${username} is taken. Try another username.`, { field: 'username', suggestions: await usernames.suggest(username) })
+  const signedInBody = async (u) => ({ authenticated: true, user: publicUser(u), hosted, signupsOpen: await signupsOpen() })
+
+  // ---------- the pepper ----------
+  let verifiedFingerprint = null
+  /** The pepper, refusing one that differs from the pepper this database's passwords were made with. */
+  async function pepperForUse() {
+    const pepper = getPepper()
+    if (!pepper) throw new HttpError(500, 'The password pepper (JOB_TRACKER_PEPPER) is not set on the server, so passwords cannot be checked.')
+    const fingerprint = pepperFingerprint(pepper)
+    if (fingerprint !== verifiedFingerprint) {
+      const stored = await repo.getSetting('pepperFingerprint')
+      if (stored && stored !== fingerprint) {
+        throw new HttpError(500, 'The password pepper on the server is not the one the passwords were made with. Restore the original JOB_TRACKER_PEPPER.')
+      }
+      if (stored) verifiedFingerprint = fingerprint
+    }
+    return pepper
+  }
+  /**
+   * Remember the pepper's fingerprint once it is proven right: an admin's password checked with it, or the
+   * first admin created with it. (A sign-up proves nothing: it would hash with a wrong pepper just as well.)
+   */
+  async function confirmPepper(pepper) {
+    const fingerprint = pepperFingerprint(pepper)
+    if (verifiedFingerprint === fingerprint) return
+    if (!(await repo.getSetting('pepperFingerprint'))) await repo.setSetting('pepperFingerprint', fingerprint)
+    verifiedFingerprint = fingerprint
+  }
+
+  // Argon2id needs 64 MiB per hash: cap how many run at once. The slot is taken before any await.
+  let hashing = 0
+  async function withHashSlot(fn) {
+    if (hashing >= MAX_CONCURRENT_HASHES) throw new HttpError(503, 'Busy. Try again in a moment.')
+    hashing++
+    try {
+      return await fn()
+    } finally {
+      hashing--
+    }
+  }
+
+  // An unknown email still costs one full hash check, so timing does not reveal which emails exist.
+  let dummyHash = null
+  const dummyHashFor = (pepper) => (dummyHash ??= hashPassword(randomBytes(16).toString('hex'), pepper))
+
+  /** Count an attempt for `key`; throws 429 when over the limit. Returns the gate ({ allowed, id }). */
+  async function countAttempt(res, key, { windowMs, max }, t) {
+    const gate = await repo.beginAttempt(key, t, windowMs, max)
+    if (gate.allowed) return gate
+    const seconds = Math.ceil(gate.retryAfterMs / 1000)
+    const minutes = Math.ceil(seconds / 60)
+    res.set('Retry-After', String(seconds))
+    throw new HttpError(429, `Too many attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`)
+  }
+
+  /** Start a session for the user; false if their password hash changed meanwhile. */
+  async function startSession(req, res, user, checkedHash, t) {
+    const token = randomBytes(32).toString('base64url')
+    if (!(await repo.createSession(tokenHash(token), user.id, t, t + SESSION_MS, checkedHash))) return false
+    const previous = tokenOf(req)
+    if (previous) await repo.deleteSession(tokenHash(previous))
+    await repo.touchLogin(user.id, new Date(t).toISOString())
+    res.set('Set-Cookie', sessionCookie(token, SESSION_DAYS * 24 * 60 * 60, isSecure(req)))
+    return true
+  }
+
+  function readNewPassword(password, email) {
+    if (typeof password !== 'string') throw new HttpError(400, 'Choose a password.')
+    const problem = passwordProblem(password, email)
+    if (problem) throw new HttpError(400, problem)
+    return password
   }
 
   const api = express.Router()
@@ -181,114 +304,110 @@ export function createApp({
   api.use(sameOriginJsonOnly)
   api.use(express.json({ limit: '4mb' }))
 
-  const webSetup = Boolean(setupToken)
-
-  /** Start a session for the account; false if the password hash changed meanwhile. */
-  async function startSession(req, res, account, checkedHash, t) {
-    const token = randomBytes(32).toString('base64url')
-    if (!(await repo.createSession(tokenHash(token), t, t + SESSION_MS, checkedHash))) return false
-    const previous = tokenOf(req)
-    if (previous) await repo.deleteSession(tokenHash(previous))
-    res.set('Set-Cookie', sessionCookie(token, SESSION_DAYS * 24 * 60 * 60, isSecure(req)))
-    return true
-  }
-
-  /** Count a sign-in (or setup) attempt for this address; throws 429 when over the limit. */
-  async function limitAttempts(req, res, t) {
-    const ip = req.ip || 'unknown'
-    const gate = await repo.beginLoginAttempt(ip, t, loginLimit.windowMs, loginLimit.perIp)
-    if (!gate.allowed) {
-      const seconds = Math.ceil(gate.retryAfterMs / 1000)
-      const minutes = Math.ceil(seconds / 60)
-      res.set('Retry-After', String(seconds))
-      throw new HttpError(429, `Too many failed attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`)
-    }
-    return ip
-  }
-
+  // ---------- signed out ----------
   api.get('/session', async (req, res) => {
-    const account = await repo.getAccount()
-    if (!account) return res.json({ authenticated: false, setupRequired: true, hosted, webSetup })
-    if (!(await signedIn(req))) return res.json({ authenticated: false })
-    res.json({ authenticated: true, email: account.email, hosted })
+    const user = await currentUser(req)
+    if (user) return res.json(await signedInBody(user))
+    res.json({ authenticated: false, setupRequired: (await repo.countAdmins()) === 0, webSetup: Boolean(setupToken), hosted, signupsOpen: await signupsOpen() })
   })
 
-  let hashing = 0
+  /** Is this username free? The Bloom filter answers most checks without touching the database. */
+  api.get('/username', async (req, res) => {
+    await countAttempt(res, `username:${req.ip || 'unknown'}`, limit.usernameCheck, now())
+    const username = normalizeUsername(typeof req.query.name === 'string' ? req.query.name : '')
+    const problem = usernameProblem(username)
+    if (problem) return res.json({ username, available: false, problem })
+    const me = await currentUser(req)
+    if (me && me.username === username) return res.json({ username, available: true })
+    if (await usernames.isTaken(username)) return res.json({ username, available: false, suggestions: await usernames.suggest(username) })
+    res.json({ username, available: true })
+  })
+
   api.post('/login', async (req, res) => {
     const { email, password } = req.body ?? {}
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       throw new HttpError(400, 'Enter your email and password.')
     }
-    const account = await repo.getAccount()
-    if (!account) {
-      return res.status(409).json({ error: 'No login has been created yet.', setupRequired: true, hosted, webSetup })
-    }
-    const pepper = getPepper()
-    if (!pepper) {
-      throw new HttpError(500, 'The password pepper (JOB_TRACKER_PEPPER) is not set on the server, so passwords cannot be checked.')
-    }
-    if (hashing >= MAX_CONCURRENT_HASHES) throw new HttpError(503, 'Busy. Try again in a moment.')
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      const t = now()
+      // Counted before the password check, so parallel guesses can't exceed the limit.
+      const key = `login:${req.ip || 'unknown'}`
+      const gate = await countAttempt(res, key, limit.login, t)
+      const user = await repo.getUserByEmail(normalizeEmail(email).slice(0, 254))
+      const passwordOk = [...password].length <= PASSWORD_MAX && (await verifyPassword(user ? user.passwordHash : await dummyHashFor(pepper), password, pepper))
+      if (!user || !passwordOk) throw new HttpError(401, 'Incorrect email or password.')
+      // Only an admin's password vouches for the pepper: admin passwords come from set-password (which
+      // records the fingerprint itself) or the setup link, never from a sign-up under a wrong pepper.
+      if (user.role === 'admin') await confirmPepper(pepper)
 
-    // Count the attempt before checking the password, so parallel guesses can't exceed the limit.
-    const t = now()
-    const ip = await limitAttempts(req, res, t)
-
-    hashing++
-    let ok = false
-    try {
-      // The slow hash check always runs, so a wrong email costs the same time as a wrong password.
-      const passwordOk = [...password].length <= PASSWORD_MAX && (await verifyPassword(account.passwordHash, password, pepper))
-      ok = sameEmail(email.slice(0, 320), account.email) && passwordOk
-    } finally {
-      hashing--
-    }
-    if (!ok) throw new HttpError(401, 'Incorrect email or password.')
-
-    let checkedHash = account.passwordHash
-    if (needsRehash(checkedHash)) {
-      const upgraded = await hashPassword(password, pepper)
-      if ((await repo.upgradePasswordHash(checkedHash, upgraded)).rowsAffected === 1) checkedHash = upgraded
-    }
-    // Fails if the password was changed while this sign-in was being checked.
-    if (!(await startSession(req, res, account, checkedHash, t))) throw new HttpError(401, 'Incorrect email or password.')
-    await repo.clearLoginAttempts(ip)
-    res.json({ authenticated: true, email: account.email, hosted })
+      let checkedHash = user.passwordHash
+      if (needsRehash(checkedHash)) {
+        const upgraded = await hashPassword(password, pepper)
+        if ((await repo.upgradePasswordHash(user.id, checkedHash, upgraded)).rowsAffected === 1) checkedHash = upgraded
+      }
+      // Fails if the password was changed while this sign-in was being checked.
+      if (!(await startSession(req, res, user, checkedHash, t))) throw new HttpError(401, 'Incorrect email or password.')
+      // Forget only this attempt: failed guesses at other accounts from this address keep counting.
+      if (gate.id != null) await repo.forgetAttempt(gate.id)
+      res.json(await signedInBody(user))
+    })
   })
 
-  /**
-   * One-time setup in the browser: only while no login exists, and only with the secret
-   * JOB_TRACKER_SETUP_TOKEN. Afterwards it is permanently off (409).
-   */
+  /** Why creating this account failed: email or username taken (the database's UNIQUE index decided). */
+  async function accountConflict(email, username) {
+    if (await repo.getUserByEmail(email)) return new HttpError(409, 'An account with this email already exists. Sign in instead.', { field: 'email' })
+    return usernameTaken(username)
+  }
+
+  api.post('/signup', async (req, res) => {
+    if (!(await signupsOpen())) throw new HttpError(403, 'Sign-ups are closed. Ask the site owner for an account.')
+    const name = readName(req.body?.name)
+    const username = readUsername(req.body?.username)
+    const email = readEmail(req.body?.email)
+    const password = readNewPassword(req.body?.password, email)
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      const t = now()
+      await countAttempt(res, `signup:${req.ip || 'unknown'}`, limit.signup, t)
+      if (await usernames.isTaken(username)) throw await usernameTaken(username)
+      const passwordHash = await hashPassword(password, pepper)
+      const user = await repo.createUser({ email, name, username, passwordHash })
+      if (!user) throw await accountConflict(email, username)
+      await repo.recordFirstFingerprint(pepperFingerprint(pepper))
+      if (!(await startSession(req, res, user, passwordHash, t))) return res.json({ authenticated: false })
+      res.json(await signedInBody(user))
+    })
+  })
+
+  /** First admin, from the private setup link: only with the setup token, only while no admin exists. */
   api.post('/setup', async (req, res) => {
-    if (!webSetup) throw new HttpError(404, 'Setting up in the browser is not enabled. Use "npm run set-password".')
-    if (await repo.getAccount()) throw new HttpError(409, 'A login already exists. Sign in instead.')
-    const { email, password, token } = req.body ?? {}
-    if (typeof email !== 'string' || typeof password !== 'string' || typeof token !== 'string') {
-      throw new HttpError(400, 'Fill in every field.')
-    }
-    const pepper = getPepper()
-    if (!pepper) throw new HttpError(500, 'The password pepper (JOB_TRACKER_PEPPER) is not set on the server.')
-    if (hashing >= MAX_CONCURRENT_HASHES) throw new HttpError(503, 'Busy. Try again in a moment.')
-
-    const t = now()
-    const ip = await limitAttempts(req, res, t)
-    if (!timingSafeEqual(sha256(token.trim()), sha256(setupToken))) throw new HttpError(403, 'That setup token is not right.')
-    const cleanEmail = email.trim()
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 320) throw new HttpError(400, 'That does not look like an email address.')
-    const problem = passwordProblem(password, cleanEmail)
-    if (problem) throw new HttpError(400, problem)
-
-    hashing++
-    let passwordHash
-    try {
-      passwordHash = await hashPassword(password, pepper)
-    } finally {
-      hashing--
-    }
-    if (!(await repo.createAccountIfMissing(cleanEmail, passwordHash))) throw new HttpError(409, 'A login already exists. Sign in instead.')
-    await repo.clearLoginAttempts(ip)
-    const started = await startSession(req, res, null, passwordHash, t)
-    res.json(started ? { authenticated: true, email: cleanEmail, hosted } : { authenticated: false })
+    if (!setupToken) throw new HttpError(404, 'Setting up in the browser is not enabled. Use "npm run set-password".')
+    if ((await repo.countAdmins()) > 0) throw new HttpError(409, 'This site is already set up. Sign in instead.')
+    const token = req.body?.token
+    if (typeof token !== 'string') throw new HttpError(400, 'Invalid request.')
+    const name = readName(req.body?.name)
+    const username = readUsername(req.body?.username)
+    const email = readEmail(req.body?.email)
+    const password = readNewPassword(req.body?.password, email)
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      const t = now()
+      const key = `setup:${req.ip || 'unknown'}`
+      await countAttempt(res, key, limit.login, t)
+      if (!sha256(token.trim()).equals(sha256(setupToken))) throw new HttpError(403, 'This setup link is not valid.')
+      if (await usernames.isTaken(username)) throw await usernameTaken(username)
+      const passwordHash = await hashPassword(password, pepper)
+      const user = await repo.createFirstAdmin({ email, name, username, passwordHash })
+      if (!user) {
+        if ((await repo.countAdmins()) > 0) throw new HttpError(409, 'This site is already set up. Sign in instead.')
+        throw await accountConflict(email, username)
+      }
+      await confirmPepper(pepper)
+      await repo.clearAttempts(key)
+      if (!(await startSession(req, res, user, passwordHash, t))) return res.json({ authenticated: false })
+      res.json(await signedInBody(user))
+    })
   })
 
   api.post('/logout', async (req, res) => {
@@ -298,20 +417,315 @@ export function createApp({
     res.status(204).end()
   })
 
-  // Everything below requires a session.
+  // ---------- everything below requires a session ----------
   api.use(async (req, res, next) => {
-    if (!(await signedIn(req))) throw new HttpError(401, 'Your session has ended. Sign in again.')
+    const user = await currentUser(req)
+    if (!user) throw new HttpError(401, 'Your session has ended. Sign in again.')
+    // Every tab shares the cookie: if this tab expects a different account (another tab signed in as
+    // someone else since), refuse rather than read or change the wrong person's data.
+    const expected = req.get('x-job-tracker-user')
+    if (expected !== undefined && expected !== String(user.id)) {
+      return res.status(409).json({ error: "You're signed in as someone else in another tab. Reload this page.", accountChanged: true })
+    }
+    req.user = user
     next()
   })
 
+  api.post('/password', async (req, res) => {
+    const { currentPassword, newPassword } = req.body ?? {}
+    if (typeof currentPassword !== 'string' || !currentPassword) throw new HttpError(400, 'Enter your current password.')
+    const user = req.user
+    readNewPassword(newPassword, user.email)
+    if (newPassword === currentPassword) throw new HttpError(400, 'Choose a password that is different from the current one.')
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      const t = now()
+      const key = `password:${user.id}`
+      await countAttempt(res, key, limit.password, t)
+      if (!([...currentPassword].length <= PASSWORD_MAX && (await verifyPassword(user.passwordHash, currentPassword, pepper)))) {
+        throw new HttpError(403, 'Your current password is not right.')
+      }
+      await repo.setPassword(user.id, await hashPassword(newPassword, pepper), { mustChangePassword: false, keepTokenHash: tokenHash(tokenOf(req)) })
+      await repo.clearAttempts(key)
+      res.json({ ok: true })
+    })
+  })
+
+  const YEAR_MS = 365 * 24 * 60 * 60 * 1000
+  /** { username, changesLeft, nextChangeAt }: changes left in the last 365 days, and when the next one frees up. */
+  async function usernameStatus(userId, username) {
+    const { count, oldest } = await repo.usernameChangeWindow(userId)
+    const changesLeft = Math.max(0, USERNAME_CHANGES_PER_YEAR - count)
+    const nextChangeAt = changesLeft === 0 && oldest ? new Date(Date.parse(oldest) + YEAR_MS).toISOString() : null
+    return { username, changesLeft, nextChangeAt }
+  }
+  const changeLimitReached = (nextChangeAt) =>
+    new HttpError(
+      429,
+      `You've changed your username ${USERNAME_CHANGES_PER_YEAR} times in the past year. You can change it again after ${nextChangeAt ? nextChangeAt.slice(0, 10) : 'a while'}.`,
+      { nextChangeAt },
+    )
+
+  api.get('/account/username', async (req, res) => {
+    res.json(await usernameStatus(req.user.id, req.user.username))
+  })
+
+  /** Choose your username, or change it: at most 5 changes in any 365 days (the database enforces it too). */
+  api.post('/account/username', async (req, res) => {
+    const username = readUsername(req.body?.username)
+    const current = req.user.username
+    if (username === current) return res.json(await usernameStatus(req.user.id, current))
+    if (current) {
+      const status = await usernameStatus(req.user.id, current)
+      if (status.changesLeft === 0) throw changeLimitReached(status.nextChangeAt)
+    }
+    if (await usernames.isTaken(username)) throw await usernameTaken(username)
+    const result = await repo.setUsername(req.user.id, username)
+    if (result === 'taken') throw await usernameTaken(username)
+    if (result === 'limit') throw changeLimitReached((await usernameStatus(req.user.id, current)).nextChangeAt)
+    res.json(await usernameStatus(req.user.id, username))
+  })
+
+  api.post('/account/name', async (req, res) => {
+    const name = readName(req.body?.name)
+    await repo.setName(req.user.id, name)
+    res.json({ name })
+  })
+
+  // Your own jobs and statuses.
   api.get('/data', async (req, res) => {
-    res.json(await repo.readState())
+    res.json(await repo.readState(req.user.id))
   })
 
   api.post('/write', async (req, res) => {
-    await repo.applyChanges(parseChanges(req.body))
-    res.json(await repo.readState())
+    await repo.applyChanges(req.user.id, parseChanges(req.body))
+    res.json(await repo.readState(req.user.id))
   })
+
+  // ---------- people: search, profiles, follows and blocks ----------
+  // Follows and blocks are stored by user id, so a username change never affects them. Someone who
+  // has blocked you doesn't exist for you: every lookup answers exactly as if there were no such person.
+  const requireUsername = (req, res, next) => {
+    if (!req.user.username) throw new HttpError(403, 'Choose your username first.', { needsUsername: true })
+    next()
+  }
+  const noProfile = () => new HttpError(404, "This profile doesn't exist.")
+  const noUsername = (raw) => new HttpError(404, `No one has the username @${normalizeUsername(raw).slice(0, 40)}.`)
+
+  /** The person meant by { userId } or { username }; null if there is none, they have no username yet, or they blocked you. */
+  async function findPerson(me, { userId, username } = {}) {
+    let person = null
+    if (typeof username === 'string') {
+      const name = normalizeUsername(username)
+      if (!usernameProblem(name)) person = await repo.getUserByUsername(name)
+    } else if (userId !== undefined && userId !== null) {
+      const id = Number(userId)
+      if (Number.isSafeInteger(id) && id > 0) person = await repo.getUserById(id)
+    }
+    if (!person?.username) return null
+    if (person.id !== me.id && (await repo.hasBlocked(person.id, me.id))) return null
+    return person
+  }
+
+  /** findPerson, or the 404 that fits how they were named. */
+  async function personOr404(me, body = {}) {
+    const person = await findPerson(me, body)
+    if (person) return person
+    throw typeof body.username === 'string' ? noUsername(body.username) : noProfile()
+  }
+
+  /** The other person in an action on your own lists: { userId } as given (safe even after a rename), or { username } looked up now. */
+  async function otherId(me, body) {
+    if (body?.userId !== undefined) return readUserId(body.userId)
+    if (typeof body?.username === 'string') return (await personOr404(me, body)).id
+    throw new HttpError(400, 'Invalid request.')
+  }
+
+  const people = express.Router()
+  people.use(requireUsername)
+
+  /** Search by username (starts with) or name (contains). */
+  people.get('/', async (req, res) => {
+    await countAttempt(res, `people:${req.user.id}`, limit.people, now())
+    const raw = typeof req.query.q === 'string' ? req.query.q : ''
+    const text = [...raw.normalize('NFKC').trim().replace(/^@+/, '')].slice(0, 50).join('')
+    if ([...text].length < 2) return res.json({ people: [] })
+    res.json({ people: await repo.searchPeople(req.user.id, text) })
+  })
+
+  /** A profile. Anyone can see the name, username and counts; applications only unlock for accepted followers. */
+  people.get('/:key', async (req, res) => {
+    await countAttempt(res, `people:${req.user.id}`, limit.people, now())
+    const key = req.params.key
+    const person = await findPerson(req.user, /^\d+$/.test(key) ? { userId: key } : { username: key })
+    if (!person) throw noProfile()
+    const isYou = person.id === req.user.id
+    const rel = isYou
+      ? { following: 'no', followsYou: false, requestedYou: false, blocked: false, blockedYou: false }
+      : await repo.relationship(req.user.id, person.id)
+    if (rel.blockedYou) throw noProfile()
+    const counts = await repo.followCounts(person.id)
+    res.json({
+      userId: person.id,
+      username: person.username,
+      name: person.name,
+      isYou,
+      following: rel.following,
+      followsYou: rel.followsYou,
+      requestedYou: rel.requestedYou,
+      blocked: rel.blocked,
+      canView: isYou || rel.following === 'yes',
+      followerCount: counts.followers,
+      followingCount: counts.following,
+    })
+  })
+  api.use('/people', people)
+
+  const friends = express.Router()
+  friends.use(requireUsername)
+
+  /** { followers, following, requests, requested, blocked } */
+  friends.get('/', async (req, res) => {
+    res.json(await repo.listConnections(req.user.id))
+  })
+
+  /** Follow: ask to see someone's applications ({ username } or { userId }). */
+  friends.post('/request', async (req, res) => {
+    const body = req.body ?? {}
+    if (typeof body.username !== 'string' && body.userId === undefined) throw new HttpError(400, 'Enter their username.')
+    await countAttempt(res, `request:${req.user.id}`, limit.request, now())
+    const owner = await personOr404(req.user, body)
+    if (owner.id === req.user.id) throw new HttpError(400, "That's you.")
+    if (await repo.hasBlocked(req.user.id, owner.id)) throw new HttpError(409, `You've blocked @${owner.username}. Unblock them first.`)
+    const state = await repo.requestAccess(req.user.id, owner.id, new Date(now()).toISOString())
+    if (state === 'blocked') throw typeof body.username === 'string' ? noUsername(body.username) : noProfile()
+    const at = `@${owner.username}`
+    const message = {
+      requested: `Follow request sent to ${at}. Once they accept, you'll see their applications.`,
+      pending: `You've already asked ${at}. Waiting for them to accept.`,
+      following: `You already follow ${at}.`,
+    }[state]
+    res.json({ ok: true, state, message })
+  })
+
+  /** Accept or decline someone's request to follow you. */
+  friends.post('/respond', async (req, res) => {
+    const ok = await repo.respondToRequest(req.user.id, await otherId(req.user, req.body), req.body?.accept === true, new Date(now()).toISOString())
+    if (!ok) throw new HttpError(404, 'That request is no longer waiting for an answer.')
+    res.json({ ok: true })
+  })
+
+  /** Withdraw a request you sent. */
+  friends.post('/cancel', async (req, res) => {
+    await repo.cancelRequest(req.user.id, await otherId(req.user, req.body))
+    res.json({ ok: true })
+  })
+
+  /** Stop following someone (also withdraws a pending request). */
+  friends.post('/unfollow', async (req, res) => {
+    await repo.deleteConnection(req.user.id, await otherId(req.user, req.body))
+    res.json({ ok: true })
+  })
+
+  /** Remove a follower: they can't see your applications any more. */
+  friends.post('/remove', async (req, res) => {
+    await repo.deleteConnection(await otherId(req.user, req.body), req.user.id)
+    res.json({ ok: true })
+  })
+
+  /** Block: your profile stops existing for them, and any following between you ends. */
+  friends.post('/block', async (req, res) => {
+    const person = await personOr404(req.user, req.body ?? {})
+    if (person.id === req.user.id) throw new HttpError(400, "You can't block yourself.")
+    await repo.block(req.user.id, person.id, new Date(now()).toISOString())
+    res.json({ ok: true })
+  })
+
+  friends.post('/unblock', async (req, res) => {
+    let id = null
+    if (req.body?.userId !== undefined) id = readUserId(req.body.userId)
+    else if (typeof req.body?.username === 'string') id = (await repo.getUserByUsername(normalizeUsername(req.body.username)))?.id ?? null
+    if (!id || !(await repo.unblock(req.user.id, id))) throw new HttpError(404, "You haven't blocked this person.")
+    res.json({ ok: true })
+  })
+
+  // Read-only, and checked against the database on every request, so unfollowing, removing a
+  // follower or blocking takes effect at once.
+  friends.get('/:userId/applications', async (req, res) => {
+    const ownerId = readUserId(req.params.userId)
+    if (ownerId === req.user.id) throw new HttpError(403, 'This is your own page.')
+    const owner = await findPerson(req.user, { userId: ownerId })
+    if (!owner) throw noProfile()
+    if (!(await repo.canView(req.user.id, ownerId))) {
+      throw new HttpError(403, `Follow @${owner.username} to see their applications.`, { locked: true })
+    }
+    res.json({
+      owner: { userId: owner.id, username: owner.username, name: owner.name, followsYou: await repo.canView(ownerId, req.user.id) },
+      ...(await repo.readShared(ownerId)),
+    })
+  })
+  api.use('/friends', friends)
+
+  // ---------- admin ----------
+  const admin = express.Router()
+  admin.use((req, res, next) => {
+    if (req.user.role !== 'admin') throw new HttpError(403, 'Only the admin can do that.')
+    next()
+  })
+
+  admin.get('/users', async (req, res) => {
+    res.json({ users: await repo.listUsers(), signupsOpen: await signupsOpen() })
+  })
+
+  admin.post('/users', async (req, res) => {
+    const email = readEmail(req.body?.email)
+    const given = req.body?.password
+    const password = given === undefined || given === '' ? temporaryPassword() : readNewPassword(given, email)
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      // No name or username: the person chooses both when they first sign in.
+      const user = await repo.createUser({ email, passwordHash: await hashPassword(password, pepper), mustChangePassword: true })
+      if (!user) throw new HttpError(409, 'An account with this email already exists.', { field: 'email' })
+      const listed = (await repo.listUsers()).find((u) => u.id === user.id)
+      res.json({ user: listed, ...(given ? {} : { temporaryPassword: password }) })
+    })
+  })
+
+  admin.delete('/users/:id', async (req, res) => {
+    const id = readUserId(req.params.id)
+    if (id === req.user.id) throw new HttpError(400, "You can't delete your own account.")
+    const target = await repo.getUserById(id)
+    if (!target) throw new HttpError(404, 'No such user.')
+    if (target.role === 'admin') throw new HttpError(400, "Admin accounts can't be deleted here.")
+    await repo.deleteUser(id)
+    res.status(204).end()
+  })
+
+  admin.post('/users/:id/reset-password', async (req, res) => {
+    const id = readUserId(req.params.id)
+    if (id === req.user.id) throw new HttpError(400, 'Change your own password from your account menu.')
+    const target = await repo.getUserById(id)
+    if (!target) throw new HttpError(404, 'No such user.')
+    if (target.role === 'admin') throw new HttpError(400, "Admin passwords can't be reset here.")
+    const password = temporaryPassword()
+    const pepper = await pepperForUse()
+    await withHashSlot(async () => {
+      await repo.setPassword(id, await hashPassword(password, pepper), { mustChangePassword: true })
+      res.json({ temporaryPassword: password })
+    })
+  })
+
+  admin.get('/settings', async (req, res) => {
+    res.json({ signupsOpen: await signupsOpen() })
+  })
+
+  admin.post('/settings', async (req, res) => {
+    if (typeof req.body?.signupsOpen !== 'boolean') throw new HttpError(400, 'Invalid request.')
+    await repo.setSetting('signupsOpen', req.body.signupsOpen ? 'true' : 'false')
+    res.json({ signupsOpen: req.body.signupsOpen })
+  })
+
+  api.use('/admin', admin)
 
   api.use(() => {
     throw new HttpError(404, 'Not found.')

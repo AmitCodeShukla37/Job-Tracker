@@ -1,15 +1,46 @@
 # Job Tracker
 
-A personal job-application tracker with a private email + password login and a SQLite database. Run it on your own computer, or put it online for free with **Vercel + Turso** (hosted SQLite).
+A job-application tracker where everyone has a private dashboard and profile. People find each other by username and can follow one another, Instagram-style: once you accept someone's follow request, they can see your applications, read-only. The site owner manages accounts in Admin mode. Runs on your own computer, or online for free with **Vercel + Turso** (hosted SQLite).
 
 **What it does**
 
+- **Your own private dashboard.** Sign up with your name, a username you choose, your email and a password. Nobody else can see or change your data unless you let them follow you.
 - **"Already applied?" check**: paste a job link or job ID to see if it's already tracked and what status it's in.
-- **Duplicate warning** while adding a job: same link, same job ID, a job ID found inside a saved link, or the same company and role. Link matching ignores tracking parameters (`utm_*`, `trk`, `refId`, …) and knows the LinkedIn, Indeed, Greenhouse, Lever, Workday, Naukri and Glassdoor URL formats.
-- **Statuses you control.** The defaults are *Directly applied, Asked for referral, Got referral, Nobody gave referral, Applied with referral, Accepted for OA, Rejected*. You can add, rename, recolour, reorder and delete them.
-- **Referrals**: record who referred you and their LinkedIn profile. The jobs table shows a "Referred by" column linking to their profile, and names you've used before autocomplete along with their LinkedIn link.
-- **Status history** per job, a pipeline bar, filters and search.
+- **Duplicate warning** while adding a job: same link, same job ID, a job ID found inside a saved link, or the same company and role. Link matching ignores tracking parameters and knows the LinkedIn, Indeed, Greenhouse, Lever, Workday, Naukri and Glassdoor URL formats.
+- **Statuses you control.** The defaults are *Directly applied, Asked for referral, Got referral, Nobody gave referral, Applied with referral, Accepted for OA, Rejected*. Add, rename, recolour, reorder or delete them.
+- **Referrals**: record who referred you and their LinkedIn profile, shown in a "Referred by" column.
+- **Your profile**: your details, your progress (applications over time, by status), your referral contacts, the companies you've applied to, your previous applications, and how many people you follow and who follow you.
+- **People** (see below): search by name or username, follow, see followers and following, and block.
+- **Admin mode** for the site owner: add and delete users, reset passwords, open or close sign-ups.
 - **Backup**: export JSON or CSV, import or merge a JSON backup.
+
+## Usernames, following and blocking
+
+- **Usernames**:
+  - Everyone **chooses their own**. Accounts made before usernames existed, or added by the admin, pick one at their next sign-in.
+  - A username is 3–20 characters: lowercase letters, numbers, `_` and `.`, starting with a letter.
+  - You can change it **at most 5 times in any 12 months**; choosing your first one doesn't count. The database itself enforces the limit.
+  - A username you give up becomes free for others.
+- **Search** anyone by name or username and open their profile. Before they accept you, a profile shows only their name, username and follower counts; their applications, job links and referral contacts stay **hidden**.
+- **Follow** sends a request. Once they **accept**, their profile unlocks: their applications, job links and referral contacts, read-only.
+  - It works one way at a time. If Alice follows Bob and Bob accepts, Alice sees Bob's applications. Bob sees Alice's only after he follows her and she accepts.
+  - Nobody can add, edit or delete anything on a page they follow, and **notes always stay private**.
+- **People** shows four separate lists: **Followers** (who can see your applications), **Following** (whose applications you can see), **Requests** (people asking to follow you) and **Sent** (your requests waiting for an answer).
+  - **Unfollow** someone or **remove** a follower; either takes effect immediately.
+  - Changing a username never affects these lists: they're stored by account, not by name.
+- **Block** someone (from their profile):
+  - Any following between you ends, in both directions.
+  - For them, your profile **doesn't exist**: they can't find you in search, open your profile or send you a request, and they get exactly the same answers as for a username nobody has.
+  - **Unblock** from the Blocked list or their profile. Old follows don't come back; they would have to follow you again.
+
+## Admin mode
+
+The site owner's account is the admin and sees an **Admin** button. Admin mode lists users (name, username, email, number of jobs, followers and following; never the jobs themselves) and lets you:
+
+- **Add a user** by email. They get a temporary password, and at first sign-in they choose their own password, name and username.
+- **Reset a password.** This signs the user out and gives them a new temporary password.
+- **Delete a user** together with all their data, follows and blocks.
+- **Open or close new sign-ups.**
 
 ## Run it on your computer
 
@@ -17,32 +48,30 @@ Requires **Node.js 20.19 or newer**.
 
 ```bash
 npm install
-npm run set-password      # or: npm run set-password:show   to see the password as you type
+npm run set-password      # creates YOUR admin login (or: npm run set-password:show to see what you type)
 npm run dev               # http://localhost:5173 (reloads as you change the code)
 ```
 
-For everyday use, run `npm run build` once (and after each update), then `npm start` and open http://localhost:3000.
+For everyday use, run `npm run build` once (and after each update), then `npm start` and open http://localhost:3000. Other people create their accounts with **Create an account** on the sign-in page.
 
-`set-password` asks for your email and a password (at least 12 characters). The first time, it also creates `.env` with your password **pepper**. Run it again any time to change your email or password; it signs out every open session.
+`set-password` also creates `.env` with the password **pepper** the first time. Run it again any time to change the admin password, or give a different email to move the admin login to it (it never creates a second admin). You choose your name and username in the browser when you first sign in.
 
-**Back up** `data/job-tracker.db` (your jobs and the password hash) and `.env` (the pepper), keeping the two in separate places. If you lose `.env`, run `npm run set-password` to set a new password; your jobs are not affected. Or use **Data → Backup (.json)** in the app. Git ignores both `data/` and `.env`, so they never end up on GitHub.
+**Back up** `data/job-tracker.db` (everyone's data and password hashes) and `.env` (the pepper), keeping the two in separate places. Git ignores both. Every password depends on the pepper, so keep it safe: the app refuses to run with a different one rather than lock everyone out.
 
 ## Put it online for free (Vercel + Turso)
 
-Vercel can't keep a database file between requests, so the online version stores its SQLite database in **Turso**, a hosted SQLite service with a free plan that connects to Vercel in a few clicks.
-
-1. **Push this repository to GitHub.** Your data and `.env` are not included.
-2. **Create the Vercel project.** Go to [vercel.com](https://vercel.com), sign up with GitHub (the Hobby plan is free), then choose **Add New… → Project**, import **Job-Tracker** and click **Deploy**. The build settings come from `vercel.json`. At this point the site says "The database is not connected"; that's the next step.
-3. **Connect the database.** In the project, open the **Storage** tab, create a **Turso** database (free plan) and connect it to the project for all environments. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` for you.
-4. **Add two secrets.** On your computer, run `npm run pepper` twice and copy the two values. In Vercel, go to **Settings → Environment Variables** and add:
+1. **Push this repository to GitHub.**
+2. **Create the Vercel project.** At [vercel.com](https://vercel.com), sign up with GitHub (the Hobby plan is free), choose **Add New… → Project**, import **Job-Tracker** and click **Deploy**.
+3. **Connect the database.** In the project's **Storage** tab, create a **Turso** database (free plan) and connect it to the project. Leave "Create database branch" unticked and the prefix empty.
+4. **Add two secrets.** On your computer, run `npm run pepper` twice. In Vercel, go to **Settings → Environment Variables** and add:
    - `JOB_TRACKER_PEPPER` set to the first value. Also save it in your password manager.
    - `JOB_TRACKER_SETUP_TOKEN` set to the second value.
-5. **Redeploy.** Go to **Deployments**, open the **⋯** menu on the latest deployment and choose **Redeploy**. Settings only apply to new deployments.
-6. **Create your login.** Open `https://<your-project>.vercel.app`, fill in your email, a password and the setup token, and you're in. This setup page only works while no login exists, so it is permanently off afterwards, and you can delete `JOB_TRACKER_SETUP_TOKEN`.
+5. **Redeploy.** In **Deployments**, open the **⋯** menu on the latest one and choose **Redeploy**.
+6. **Create your admin login.** Open `https://<your-project>.vercel.app/#setup=<the setup token>` once and choose your name, username, email and password. The token stays in your browser (the part after `#` is never sent to the server's logs), and the page clears it from the address bar. The link stops working once an admin exists.
 
-From then on, every push to GitHub redeploys automatically.
+Every push to GitHub redeploys automatically, and the database is upgraded on the first request after a deploy. Your computer and the online site are separate databases; move jobs with **Data → Backup / Import**.
 
-**To change the online password later**, run this from the project folder:
+**Changing the admin password online later:**
 
 ```bash
 npx vercel login
@@ -51,45 +80,51 @@ npx vercel env pull .env.production.local --environment=production
 npm run set-password:vercel
 ```
 
-If Vercel doesn't hand back the pepper (variables marked *Sensitive* stay hidden), the command asks you to paste it. `.env.production.local` contains secrets and is git-ignored.
-
-Your computer and the online site are separate trackers with separate databases. To move jobs between them, use **Data → Backup (.json)** on one and **Data → Import → Merge** on the other.
+If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIVE]`), the command asks you to paste the one from your password manager. It refuses to use a different pepper, so it can't lock you out. Anyone can also change their own password from the account menu.
 
 ## Security
 
 - **Password hashing**: Argon2id with RFC 9106's recommended parameters (64 MiB memory, 3 passes, 4 lanes).
   - **Salt**: a fresh random 16-byte salt for every hash.
-  - **Pepper**: a 256-bit secret used as Argon2's secret key input. It lives only in `.env` or the Vercel settings, never in the database, so a copy of the database alone can't be used to guess the password.
-  - Passwords are Unicode-normalised (NFKC) before hashing, and very common passwords are refused.
-  - Hashes made with weaker settings are upgraded automatically at sign-in.
+  - **Pepper**: a 256-bit secret used as Argon2's secret key input, kept only in `.env` or the Vercel settings, never in the database.
+  - The database stores only a keyed fingerprint of the pepper, so tools refuse to work with a different one.
+  - Passwords are Unicode-normalised (NFKC), and common passwords are refused.
+- **Accounts are isolated**: every query is scoped to the signed-in user, so even identical job IDs can't touch someone else's data.
+- **Following and blocking**:
+  - Access to someone's applications is checked against the database on every request, so unfollowing, removing a follower or blocking takes effect immediately.
+  - Followers never see your notes or your status history, and nobody else ever sees your email.
+- **Usernames**:
+  - Unique (enforced by the database).
+  - Availability checks first go through a **Bloom filter**, so most "is this free?" questions need only a tiny version read instead of a username lookup. A "maybe taken" answer is always confirmed by the database, so the filter can't wrongly refuse or allow a name.
+  - Every server instance rebuilds its filter when any username changes.
 - **Sign-in**:
-  - A wrong email and a wrong password get the same error and take the same time.
-  - Each address gets 5 attempts per 15 minutes. Attempts are counted in the database before the password is checked, so the limit holds even with parallel requests and across Vercel's serverless instances.
-  - A sign-in that was being checked when the password changed can't complete.
-- **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api` (and `Secure` online). Only its SHA-256 hash is stored, and it expires after 14 days.
+  - A wrong password and an unknown email get the same answer in the same time.
+  - Sign-ins are limited to 5 per address per 15 minutes (a successful sign-in doesn't wipe earlier failed guesses), and new accounts to 5 per address per hour, counted in the database so the limits hold on Vercel too.
+  - Searches, profile views, follow requests and username checks are rate-limited too.
+  - Temporary passwords must be changed at the first sign-in.
+- **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api` (`Secure` online), stored only as a SHA-256 hash. It expires after 14 days. Changing your password signs out your other sessions.
 - **Requests**:
   - Writes from other sites, and anything that isn't JSON, are refused.
-  - On your computer, requests to unknown host names are refused, which blocks DNS-rebinding attacks.
+  - On your computer, requests to unknown host names are refused, which blocks DNS rebinding.
   - A strict Content Security Policy and other security headers are set.
-- **On your computer**:
-  - The server listens on this computer only, on both `127.0.0.1` and `::1`.
-  - The dev server never serves the database folder, `.env` or the server code.
+- **Not yet available: email verification.** The app can't send email, so sign-ups aren't verified. Before accepting a follow request, make sure you know who the username belongs to.
+- **Limit of the "doesn't exist" illusion**: usernames are unique, so someone you've blocked could still notice that your username isn't available to register.
 
 ## Settings
 
-Put these in `.env` on your computer, or in the Vercel project settings for the online version.
+Put these in `.env` on your computer, or in the Vercel project settings online.
 
 | Variable | Where | Meaning |
 |---|---|---|
 | `JOB_TRACKER_PEPPER` | both | Password pepper (base64, 32+ bytes; `npm run pepper` makes one). Secret. |
-| `JOB_TRACKER_SETUP_TOKEN` | optional | Lets you create the first login in the browser (16+ characters). Off once a login exists. |
+| `JOB_TRACKER_SETUP_TOKEN` | optional | Enables the one-time `#setup=` link for creating the first admin (16+ characters). |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | Vercel | Set by the Turso integration. If they're in `.env` on your computer, the local server uses Turso too. |
 | `PORT` | computer | Defaults to 3000 for `npm start` and 5173 for `npm run dev`. |
 | `HOST` | computer | Defaults to this computer only. `0.0.0.0` makes it reachable from other devices; only do that behind HTTPS. |
 | `ALLOWED_HOSTS` | computer | Extra host names to accept besides localhost, comma-separated. |
 | `DATA_DIR` | computer | Folder for `job-tracker.db` (default `data`). |
 | `COOKIE_SECURE` | computer | `true` when you serve it over HTTPS yourself. |
-| `TRUST_PROXY` | computer | `true`, a hop count, or proxy addresses when a reverse proxy forwards requests. |
+| `TRUST_PROXY` | computer | The number of proxies in front of the app (usually `1`), or their addresses, e.g. `loopback`. Don't use `true`: it lets visitors pick their own address and dodge the sign-in limit. |
 
 ## Tests
 
@@ -104,13 +139,14 @@ api/index.js       the Vercel Function (serves /api/* online)
 vercel.json        Vercel build, routing and security headers
 server/
   index.js         runs it on your computer (Vite middleware in dev, dist/ in production)
-  app.js           API: sign-in, setup, sessions, data; security headers and guards
-  password.js      Argon2id hashing with salt + pepper
-  db.js            SQLite (libSQL) schema, migrations, queries, sign-in limits
-  set-password.js  "npm run set-password" / "set-password:vercel"
-  config.js        settings, .env and pepper handling
+  app.js           API: accounts, sessions, data, people (search, profiles, follows, blocks), admin; security headers and guards
+  db.js            SQLite (libSQL) schema, migrations and every query (all scoped by user)
+  bloom.js         the Bloom filter in front of username lookups
+  password.js      Argon2id hashing with salt + pepper; temporary passwords
+  set-password.js  "npm run set-password" / "set-password:vercel" (the admin login)
+  config.js        settings, .env, pepper and Turso handling
 src/
-  lib/             shared logic (duplicate matching, referrers, statuses, jobs, import/export)
+  lib/             shared logic (usernames and names, duplicate matching, referrers, statuses, jobs, profile stats, import/export)
   backends/api.js  browser side of the API
-  components/      Dashboard, QuickCheck, Pipeline, JobList, JobForm, StatusManager, DataPanel, SignIn
+  components/      Dashboard, Profile, People, Admin, sign-in/sign-up and the rest of the screens
 ```

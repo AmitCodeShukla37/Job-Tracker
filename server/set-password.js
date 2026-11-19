@@ -1,9 +1,10 @@
-// npm run set-password         create or change your login in the local database (creates the pepper in .env the first time)
+// npm run set-password         create or change the ADMIN login in the local database (creates the pepper in .env the first time)
 // npm run set-password:show    the same, showing the password as you type
 // npm run set-password:vercel  the same for your Vercel deployment, using the settings pulled into .env.production.local
+// Other users sign up in the app; the admin manages them in Admin mode.
 import { createInterface } from 'node:readline/promises'
 import path from 'node:path'
-import { ROOT, createPepper, databaseConfig, envFile, envFileChosen, loadEnv, readPepper } from './config.js'
+import { ROOT, createPepper, databaseConfig, envFile, envFileChosen, loadEnv, pepperFingerprint, readPepper } from './config.js'
 import { openDatabase } from './db.js'
 import { hashPassword, passwordProblem } from './password.js'
 
@@ -92,26 +93,46 @@ async function main() {
   if (!pepper && database.remote) {
     if (!process.stdin.isTTY) {
       throw new Error(
-        `JOB_TRACKER_PEPPER is not in ${path.relative(ROOT, file)}.\n` +
-          'Add it in Vercel (Settings > Environment Variables; make one with "npm run pepper"), pull the settings again\n' +
-          '(npx vercel env pull .env.production.local --environment=production) and re-run this command.',
+        `JOB_TRACKER_PEPPER is not in ${path.relative(ROOT, file)} (Vercel keeps Sensitive values hidden).\n` +
+          'Run this command in a terminal so it can ask you to paste the pepper you saved when you set up Vercel.',
       )
     }
-    // Vercel does not hand back "Sensitive" variables, so ask for it instead.
+    // Vercel does not hand back Sensitive variables (they come down as "[SENSITIVE]"), so ask for it.
     console.log(`JOB_TRACKER_PEPPER is not in ${path.relative(ROOT, file)} (Vercel keeps Sensitive values hidden).`)
-    const pasted = (await askPassword('Paste the JOB_TRACKER_PEPPER value you set in Vercel: ')).trim()
+    const pasted = (await askPassword('Paste the JOB_TRACKER_PEPPER value you saved when you set up Vercel: ')).trim()
     process.env.JOB_TRACKER_PEPPER = pasted
-    pepper = readPepper(file) // validates the format
+    try {
+      pepper = readPepper(file)
+    } catch {
+      throw new Error('That is not a pepper value. Paste the exact JOB_TRACKER_PEPPER you saved in your password manager.')
+    }
     if (!pepper) throw new Error('No pepper given.')
   }
 
   const repo = openDatabase(database)
   try {
-    await repo.ready
-    const existing = await repo.getAccount()
+    await repo.init()
+    // Hashes made with a different pepper would lock everyone out, so refuse a mismatching one.
+    const storedFingerprint = await repo.getSetting('pepperFingerprint')
+    if (pepper && storedFingerprint && storedFingerprint !== pepperFingerprint(pepper)) {
+      throw new Error(
+        "This pepper is not the one this database's passwords were made with, so nothing was changed.\n" +
+          (database.remote
+            ? 'Use the original JOB_TRACKER_PEPPER from your password manager (the value set in Vercel).'
+            : `Restore the original JOB_TRACKER_PEPPER in ${path.relative(ROOT, file)} from your backup.`),
+      )
+    }
+    if (!pepper && storedFingerprint && !process.argv.includes('--new-pepper')) {
+      throw new Error(
+        `JOB_TRACKER_PEPPER is missing from ${path.relative(ROOT, file)}, but this database's passwords were made with one.\n` +
+          'Restore it from your backup. To start over with a new pepper instead (every other user will then need a\n' +
+          'password reset from Admin mode), run: node server/set-password.js --new-pepper',
+      )
+    }
+    const existing = await repo.getAdmin()
     let email, password, repeat
     if (process.stdin.isTTY) {
-      console.log(`${existing ? `Changing the login for ${existing.email}` : 'Create your Job Tracker login'} (database: ${database.label}).`)
+      console.log(`${existing ? `Changing the admin login ${existing.email}` : 'Create the admin login'} (database: ${database.label}).`)
       email = (await askVisible(`Email${existing ? ` [${existing.email}]` : ''}: `)) || existing?.email || ''
       checkEmail(email)
       if (!SHOW_PASSWORD) console.log('(Each character shows as *. To see the password as you type, run: npm run set-password:show)')
@@ -138,8 +159,26 @@ async function main() {
     const created = !pepper
     if (created) pepper = createPepper(file)
 
-    await repo.setAccount(email, await hashPassword(password, pepper))
-    console.log(`\nSaved. Sign in as ${email}. Any open sessions were signed out.`)
+    const adminEmail = email.normalize('NFKC').trim().toLowerCase()
+    const hash = await hashPassword(password, pepper)
+    let done
+    if (existing && existing.email !== adminEmail) {
+      // A different email moves the admin login (same account, same data). Never a second admin.
+      const result = await repo.changeAdminLogin(existing.id, adminEmail, hash)
+      if (result === 'taken') throw new Error(`${adminEmail} already belongs to another account, so nothing was changed.`)
+      if (result !== 'ok') throw new Error('The admin account changed while this was running. Nothing was changed; run it again.')
+      done = `Moved the admin login from ${existing.email} to ${adminEmail}. All of its sessions were signed out.`
+    } else {
+      const before = existing ? null : await repo.getUserByEmail(adminEmail)
+      await repo.setAdminAccount(adminEmail, hash)
+      done = before
+        ? `${adminEmail} already had an account: it is now the admin, with this new password. Its sessions were signed out.`
+        : `Saved. Sign in as ${adminEmail} (admin). Any open sessions of this account were signed out.`
+    }
+    await repo.setSetting('pepperFingerprint', pepperFingerprint(pepper))
+    const username = (await repo.getUserByEmail(adminEmail))?.username
+    console.log(`\n${done}${username ? ` Username: @${username}.` : ''}`)
+    if (!username) console.log("You'll choose your name and username in the browser when you first sign in.")
     if (created) {
       console.log(
         `A new password pepper was written to ${path.relative(ROOT, file)}. Back it up somewhere safe, separately from the\n` +

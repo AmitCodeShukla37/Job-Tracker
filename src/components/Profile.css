@@ -1,0 +1,524 @@
+/* Profile overview (Profile.jsx). Every rule is scoped to .profile-overview and every class it adds
+   starts with profile- (avoiding the .profile* classes index.css already uses for ProfileHeader).
+   Colours are the tokens from index.css, which switch for dark mode by themselves. */
+
+.profile-overview {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.profile-overview .profile-panel {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+}
+.profile-overview .profile-h-count {
+  color: var(--muted);
+  font-weight: 600;
+}
+.profile-overview .profile-empty {
+  padding: 18px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Details ---------- */
+.profile-overview .profile-details {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.profile-overview .profile-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  color: var(--accent-text);
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1;
+  user-select: none;
+}
+.profile-overview .profile-ident {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.profile-overview .profile-title {
+  font-size: 20px;
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-handle {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.profile-overview .profile-meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-email {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+.profile-overview .profile-email > svg {
+  flex: none;
+  margin-top: 3px;
+}
+.profile-overview .profile-email-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-follow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.profile-overview .profile-follow strong {
+  color: var(--text);
+  font-weight: 650;
+}
+.profile-overview .profile-sep {
+  color: var(--muted);
+}
+.profile-overview .profile-follow-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+.profile-overview .profile-follow-btn:first-child {
+  margin-left: -6px;
+}
+.profile-overview .profile-follow-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.profile-overview .profile-skeleton {
+  display: inline-block;
+  width: 1.6em;
+  height: 0.9em;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  vertical-align: -0.1em;
+  animation: profile-pulse 1.1s ease-in-out infinite alternate;
+}
+@keyframes profile-pulse {
+  to {
+    opacity: 0.45;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .profile-overview .profile-skeleton {
+    animation: none;
+  }
+}
+
+/* ---------- Progress: headline numbers ---------- */
+.profile-overview .profile-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+.profile-overview .profile-kpi {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.profile-overview .profile-kpi dt {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 550;
+}
+.profile-overview .profile-kpi dd {
+  margin: 0;
+}
+.profile-overview .profile-kpi-value {
+  color: var(--text);
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.profile-overview .profile-kpi-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.profile-overview .profile-conversion {
+  color: var(--text-2);
+  font-size: 13px;
+}
+.profile-overview .profile-conversion strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+/* ---------- Progress: charts ---------- */
+.profile-overview .profile-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.profile-overview .profile-chart {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.profile-overview .profile-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.profile-overview .profile-chart-titles {
+  min-width: 0;
+}
+.profile-overview .profile-chart-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.profile-overview .profile-chart-sub {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.profile-overview .profile-textbtn {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.profile-overview .profile-textbtn:hover {
+  text-decoration: underline;
+}
+.profile-overview .profile-plot {
+  position: relative;
+  min-width: 0;
+}
+.profile-overview .profile-svg {
+  display: block;
+  overflow: visible;
+  border-radius: 4px;
+}
+.profile-overview .profile-svg:focus-visible,
+.profile-overview .profile-srows:focus-visible {
+  outline-offset: 4px;
+}
+/* Chart furniture: hairline, solid, one step off the surface; text in text tokens. */
+.profile-overview .profile-gridline {
+  stroke: var(--border);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.profile-overview .profile-axisline {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+.profile-overview .profile-tick {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.profile-overview .profile-col {
+  fill: var(--c-blue);
+}
+.profile-overview .profile-band {
+  fill: var(--surface-hover);
+}
+.profile-overview .profile-hit {
+  fill: transparent;
+}
+
+/* Status breakdown: one row per status (name, bar, count and share); bars share one baseline. */
+.profile-overview .profile-srows {
+  display: grid;
+  gap: 2px;
+  border-radius: 6px;
+}
+.profile-overview .profile-srow {
+  --chip: var(--muted);
+  display: grid;
+  grid-template-columns: minmax(7rem, 36%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.profile-overview .profile-srow.is-active {
+  background: var(--surface-hover);
+}
+.profile-overview .profile-slabel {
+  min-width: 0;
+  color: var(--text);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-sbar {
+  display: block;
+  width: 100%;
+  height: 10px;
+}
+.profile-overview .profile-sbar rect {
+  fill: var(--chip);
+}
+.profile-overview .profile-sfig {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.profile-overview .profile-sfig-n {
+  min-width: 2ch;
+  color: var(--text);
+  font-weight: 600;
+  text-align: right;
+}
+.profile-overview .profile-sfig-p {
+  min-width: 4ch;
+  color: var(--muted);
+  text-align: right;
+}
+.profile-overview .profile-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--chip, var(--muted));
+  vertical-align: 1px;
+}
+
+/* Tooltip: values lead, labels follow; keyed by a short line in the mark's colour. */
+.profile-overview .profile-tip {
+  --chip: var(--c-blue);
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  gap: 1px;
+  max-width: min(260px, 80vw);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  transform: translate(-50%, calc(-100% - 8px));
+}
+.profile-overview .profile-tip.is-start {
+  transform: translate(-14px, calc(-100% - 8px));
+}
+.profile-overview .profile-tip.is-end {
+  transform: translate(calc(-100% + 14px), calc(-100% - 8px));
+}
+.profile-overview .profile-tip-value {
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.profile-overview .profile-tip-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-tip-key {
+  flex: none;
+  width: 12px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--chip);
+}
+
+/* ---------- Tables ---------- */
+.profile-overview .profile-table-wrap {
+  /* position: the containing block for the visually hidden text in the table, so the scroll box
+     clips it too (otherwise it can widen the page on phones). */
+  position: relative;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.profile-overview .profile-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.profile-overview .profile-table th,
+.profile-overview .profile-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+.profile-overview .profile-table thead th {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.profile-overview .profile-table tbody th {
+  color: var(--text);
+  font-weight: 600;
+}
+.profile-overview .profile-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.profile-overview .profile-table tbody tr:hover > * {
+  background: color-mix(in srgb, var(--surface-hover) 45%, transparent);
+}
+.profile-overview .profile-table .profile-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.profile-overview .profile-table .profile-nowrap {
+  white-space: nowrap;
+}
+.profile-overview .profile-table .profile-wrap {
+  min-width: 10rem;
+  max-width: 28rem;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-table .profile-person,
+.profile-overview .profile-table .profile-company,
+.profile-overview .profile-table .profile-role {
+  min-width: 8rem;
+  overflow-wrap: anywhere;
+}
+.profile-overview .profile-table .profile-linkcell {
+  width: 1%;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  text-align: right;
+}
+
+/* ---------- Previous applications ---------- */
+.profile-overview .profile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.profile-overview .profile-filter {
+  position: relative;
+  flex: 0 1 260px;
+  min-width: 0;
+}
+.profile-overview .profile-filter > svg {
+  position: absolute;
+  top: 50%;
+  left: 10px;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.profile-overview .profile-filter .input {
+  padding-left: 32px;
+}
+.profile-overview .profile-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+/* ---------- Wider screens ---------- */
+@media (min-width: 560px) {
+  .profile-overview .profile-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 900px) {
+  .profile-overview .profile-charts {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 6fr);
+  }
+}
+@media (min-width: 1000px) {
+  .profile-overview .profile-kpis {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+/* ---------- Phones ---------- */
+@media (max-width: 480px) {
+  .profile-overview .profile-details {
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .profile-overview .profile-avatar {
+    width: 52px;
+    height: 52px;
+    font-size: 22px;
+  }
+  .profile-overview .profile-kpi {
+    padding: 10px 12px;
+  }
+  .profile-overview .profile-kpi-value {
+    font-size: 22px;
+  }
+  .profile-overview .profile-chart {
+    padding: 12px;
+  }
+  /* The bar drops under its status name, so it gets the full width. */
+  .profile-overview .profile-srow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .profile-overview .profile-sbar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .profile-overview .profile-filter {
+    flex-basis: 100%;
+  }
+}

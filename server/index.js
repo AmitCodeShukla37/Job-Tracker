@@ -16,16 +16,16 @@ const hosts = process.env.HOST ? [process.env.HOST] : ['127.0.0.1', '::1']
 const database = databaseConfig()
 const repo = openDatabase(database)
 try {
-  await repo.ready
+  await repo.init()
 } catch (err) {
   console.error(`\n  Could not open the database (${database.label}): ${err.message}\n`)
   process.exit(1)
 }
-const hasAccount = Boolean(await repo.getAccount())
-if (hasAccount && !readPepper()) {
+const hasAdmin = (await repo.countAdmins()) > 0
+if (hasAdmin && !readPepper()) {
   console.error(
-    '\n  An account exists but the password pepper (JOB_TRACKER_PEPPER) is missing from .env.\n' +
-      '  Restore your .env, or run "npm run set-password" to set a new password.\n',
+    '\n  Accounts exist but the password pepper (JOB_TRACKER_PEPPER) is missing from .env.\n' +
+      '  Restore your .env from your backup.\n',
   )
   process.exit(1)
 }
@@ -103,7 +103,7 @@ const shown = (h) => (h === '0.0.0.0' || h === '::' ? 'localhost' : h.includes('
 const url = !process.env.HOST && bound.length === hosts.length ? `http://localhost:${port}` : `http://${shown(bound[0])}:${port}`
 console.log(`\n  Job Tracker ${dev ? '(dev) ' : ''}running at ${url}`)
 console.log(`  Database: ${database.label}`)
-if (!hasAccount) console.log('  No account yet: run "npm run set-password" to create your login.')
+if (!hasAdmin) console.log('  No admin yet: run "npm run set-password" to create your admin login.')
 console.log('')
 
 function shutdown() {

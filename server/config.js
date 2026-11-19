@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -50,14 +50,23 @@ export const dataDir = () => path.resolve(ROOT, process.env.DATA_DIR || 'data')
  * (e.g. STORAGE_URL + STORAGE_AUTH_TOKEN): any *_URL holding a libsql:// address.
  */
 export function tursoFromEnv(env = process.env) {
-  if (env.TURSO_DATABASE_URL) return { url: env.TURSO_DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN || undefined }
+  if (realValue(env.TURSO_DATABASE_URL)) return { url: env.TURSO_DATABASE_URL.trim(), authToken: realValue(env.TURSO_AUTH_TOKEN) || undefined }
   const urlKey = Object.keys(env)
     .sort()
     .find((k) => /_URL$/.test(k) && /^libsql:\/\//i.test(String(env[k] || '').trim()))
   if (!urlKey) return null
   const base = urlKey.slice(0, -'_URL'.length)
-  const tokenKey = [`${base}_AUTH_TOKEN`, `${base}_TOKEN`, `${base.replace(/_DATABASE$/, '')}_AUTH_TOKEN`, 'TURSO_AUTH_TOKEN'].find((k) => env[k])
+  const tokenKey = [`${base}_AUTH_TOKEN`, `${base}_TOKEN`, `${base.replace(/_DATABASE$/, '')}_AUTH_TOKEN`, 'TURSO_AUTH_TOKEN'].find((k) => realValue(env[k]))
   return { url: String(env[urlKey]).trim(), authToken: tokenKey ? env[tokenKey] : undefined }
+}
+
+/**
+ * A setting's value, or '' when it is missing or is the placeholder "vercel env pull" writes for
+ * Sensitive variables it cannot read back ("[SENSITIVE]").
+ */
+export function realValue(value) {
+  const v = String(value ?? '').trim()
+  return v === '[SENSITIVE]' ? '' : v
 }
 
 /**
@@ -95,12 +104,19 @@ function decodePepper(value) {
  * alone is not enough to start guessing passwords. Returns null when none is configured.
  */
 export function readPepper(file = envFile()) {
-  const fromFile = readEnvFile(file)[PEPPER_VAR]
-  const value = envFileChosen() ? fromFile || process.env[PEPPER_VAR] : process.env[PEPPER_VAR] || fromFile
+  const fromFile = realValue(readEnvFile(file)[PEPPER_VAR])
+  const fromEnv = realValue(process.env[PEPPER_VAR])
+  const value = envFileChosen() ? fromFile || fromEnv : fromEnv || fromFile
   return value ? decodePepper(value) : null
 }
 
 export const newPepper = () => randomBytes(PEPPER_BYTES).toString('base64')
+
+/**
+ * A fingerprint of the pepper (HMAC, so it reveals nothing about it). Stored in the database once a
+ * password has been verified with it, so tools can refuse to write hashes with a different pepper.
+ */
+export const pepperFingerprint = (pepper) => createHmac('sha256', pepper).update('job-tracker pepper fingerprint v1').digest('hex')
 
 /**
  * Optional one-time setup token (JOB_TRACKER_SETUP_TOKEN). While no login exists, whoever knows it

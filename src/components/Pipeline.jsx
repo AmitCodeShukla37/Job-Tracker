@@ -1,12 +1,17 @@
-import { useMemo } from 'react'
+import { useId, useMemo } from 'react'
 import { colorVar } from '../lib/constants.js'
 import { cls } from '../lib/format.js'
 import { StatusChip } from './Status.jsx'
 
 const WEEK = 7 * 24 * 60 * 60 * 1000
 
-/** Headline numbers, a segmented bar of jobs by status, and the status filter chips (its legend). */
-export function Pipeline({ jobs, statuses, counts, filter, onFilter }) {
+/**
+ * Headline numbers, a segmented bar of jobs by status, and the status filter chips (its legend).
+ * readOnly: someone else's page, whose jobs come without status history (so no "status changes").
+ * Filtering only changes what is shown, so it works on read-only pages too.
+ */
+export function Pipeline({ jobs, statuses, counts, filter, onFilter, readOnly = false }) {
+  const titleId = useId()
   const total = jobs.length
   const { addedThisWeek, movedThisWeek } = useMemo(() => {
     const since = Date.now() - WEEK
@@ -21,9 +26,9 @@ export function Pipeline({ jobs, statuses, counts, filter, onFilter }) {
   const toggle = (id) => onFilter(filter === id ? 'all' : id)
 
   return (
-    <section className="card pipeline" aria-labelledby="pipeline-title">
+    <section className="card pipeline" aria-labelledby={titleId}>
       <div className="pipeline-head">
-        <h2 id="pipeline-title">Pipeline</h2>
+        <h2 id={titleId}>Pipeline</h2>
         <dl className="stats">
           <div>
             <dt>Tracked</dt>
@@ -33,10 +38,12 @@ export function Pipeline({ jobs, statuses, counts, filter, onFilter }) {
             <dt>Added this week</dt>
             <dd>{addedThisWeek}</dd>
           </div>
-          <div>
-            <dt>Status changes this week</dt>
-            <dd>{movedThisWeek}</dd>
-          </div>
+          {!readOnly && (
+            <div>
+              <dt>Status changes this week</dt>
+              <dd>{movedThisWeek}</dd>
+            </div>
+          )}
         </dl>
       </div>
 
@@ -70,7 +77,9 @@ export function Pipeline({ jobs, statuses, counts, filter, onFilter }) {
           )}
         </div>
       ) : (
-        <p className="muted pipeline-empty">Jobs you add show up here, grouped by status.</p>
+        <p className="muted pipeline-empty">
+          {readOnly ? 'No jobs here yet.' : 'Jobs you add show up here, grouped by status.'}
+        </p>
       )}
 
       <div className="legend" role="group" aria-label="Filter jobs by status">

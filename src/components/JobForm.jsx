@@ -124,7 +124,9 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
   const linkedInError =
     !linkedIn.valid && linkedInTouched ? "That isn't a link. Paste their profile URL, e.g. linkedin.com/in/name" : ''
 
-  const confirmLeave = () => !dirty || window.confirm('Discard your unsaved changes?')
+  // While saving, the form stays open: leaving it now would let the save finish after you chose to
+  // discard it. (The dashboard only ever closes the form whose save finished.)
+  const confirmLeave = () => !saving && (!dirty || window.confirm('Discard your unsaved changes?'))
   const close = () => confirmLeave() && onClose()
 
   async function submit(e) {
@@ -165,16 +167,17 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
     <Modal
       title={isNew ? 'Add job' : 'Edit job'}
       onClose={close}
+      closeDisabled={saving}
       wide
       footer={
         <>
           {!isNew && (
-            <button type="button" className="btn btn-ghost-danger" onClick={() => onDelete(job)}>
+            <button type="button" className="btn btn-ghost-danger" onClick={() => onDelete(job)} disabled={saving}>
               <Icon name="trash" /> Delete
             </button>
           )}
           <span className="spacer" />
-          <button type="button" className="btn" onClick={close}>
+          <button type="button" className="btn" onClick={close} disabled={saving}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" form="job-form" disabled={saving}>

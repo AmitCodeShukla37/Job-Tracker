@@ -1,4 +1,15 @@
+import { randomInt } from 'node:crypto'
 import { Algorithm, Version, hash, verify } from '@node-rs/argon2'
+
+// No look-alike characters (0/O, 1/l/I), so a temporary password is easy to read out or type.
+const TEMP_ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+/** A random temporary password for admin-created accounts and resets (about 107 bits). */
+export function temporaryPassword(length = 18) {
+  let out = ''
+  for (let i = 0; i < length; i++) out += TEMP_ALPHABET[randomInt(TEMP_ALPHABET.length)]
+  return out
+}
 
 /**
  * Argon2id with RFC 9106's second recommended parameter set: 64 MiB of memory,

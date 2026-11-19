@@ -9,20 +9,30 @@ const FOCUSABLE =
 /** Keep Tab / Shift+Tab inside the dialog. */
 function trapFocus(e, root) {
   const items = [...root.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement)
-  if (!items.length) return
+  if (!items.length) {
+    e.preventDefault()
+    return
+  }
   const first = items[0]
   const last = items[items.length - 1]
   const active = document.activeElement
-  if (e.shiftKey && (active === first || !root.contains(active))) {
+  // Focus on the dialog box itself (tabIndex -1) counts as outside: the browser's next stop from
+  // there, in either direction, can be behind the dialog.
+  const outside = active === root || !root.contains(active)
+  if (e.shiftKey && (active === first || outside)) {
     e.preventDefault()
     last.focus()
-  } else if (!e.shiftKey && (active === last || !root.contains(active))) {
+  } else if (!e.shiftKey && (active === last || outside)) {
     e.preventDefault()
     first.focus()
   }
 }
 
-export function Modal({ title, onClose, footer, wide, children }) {
+/**
+ * closeDisabled: the close button is disabled (Escape and backdrop clicks still call onClose, which can refuse).
+ * className: extra classes for the dialog box.
+ */
+export function Modal({ title, onClose, footer, wide, closeDisabled = false, className, children }) {
   const titleId = useId()
   const dialogRef = useRef(null)
   const closeRef = useRef(onClose)
@@ -53,10 +63,17 @@ export function Modal({ title, onClose, footer, wide, children }) {
         if (e.target === e.currentTarget) closeRef.current()
       }}
     >
-      <div ref={dialogRef} className={cls('modal', wide && 'wide')} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <div
+        ref={dialogRef}
+        className={cls('modal', wide && 'wide', className)}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <header className="modal-head">
           <h2 id={titleId}>{title}</h2>
-          <button type="button" className="icon-btn" onClick={() => closeRef.current()} aria-label="Close">
+          <button type="button" className="icon-btn" onClick={() => closeRef.current()} aria-label="Close" disabled={closeDisabled}>
             <Icon name="x" size={18} />
           </button>
         </header>

@@ -14,7 +14,7 @@
     "set-password:show": "node server/set-password.js --show",
     "set-password:vercel": "node server/set-password.js --env=.env.production.local",
     "pepper": "node server/pepper.js",
-    "test": "node --test src/lib/match.test.js src/lib/referrer.test.js src/lib/statuses.test.js server/server.test.js"
+    "test": "node --test src/lib/match.test.js src/lib/referrer.test.js src/lib/statuses.test.js src/lib/profileStats.test.js server/server.test.js"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",

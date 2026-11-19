@@ -1,40 +1,102 @@
-import { useCallback, useEffect, useState } from 'react'
-import { apiFetch, createApiBackend } from './backends/api.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { apiFetch, authedFetch, createApiBackend } from './backends/api.js'
+
+const SESSION_ENDED = 'Your session has ended. Sign in again.'
+
+/** What a session reply says about the site itself. */
+const siteInfo = (s) => ({
+  hosted: Boolean(s.hosted),
+  signupsOpen: Boolean(s.signupsOpen),
+  setupRequired: Boolean(s.setupRequired),
+  webSetup: Boolean(s.webSetup),
+})
 
 /**
- * Who is signed in.
- *  status: 'loading' | 'setup' (no account yet) | 'signedOut' | 'ready' | 'error'
+ * The signed-in person, with `hosted` copied in (the Data panel reads user.hosted). name and
+ * username are '' until chosen.
+ */
+const userFrom = (s) => ({
+  id: s.user.id,
+  email: String(s.user.email ?? ''),
+  name: String(s.user.name ?? ''),
+  username: String(s.user.username ?? ''),
+  role: s.user.role === 'admin' ? 'admin' : 'user',
+  mustChangePassword: Boolean(s.user.mustChangePassword),
+  createdAt: String(s.user.createdAt ?? ''), // "member since"
+  hosted: Boolean(s.hosted),
+})
+
+/**
+ * An error about one field ({ error, field, suggestions? }) goes back to the form, to show at that
+ * field: { field, message, suggestions, taken }.
+ */
+const fieldError = (err) =>
+  err.data?.field
+    ? {
+        field: String(err.data.field),
+        message: err.message,
+        suggestions: Array.isArray(err.data.suggestions) ? err.data.suggestions : [],
+        taken: err.status === 409,
+      }
+    : null
+
+/**
+ * Who is signed in, and how this site lets people in.
+ *  status: 'loading' | 'signedOut' | 'ready' | 'error'
+ *  user (when ready): { id, email, name, username, role: 'admin' | 'user', mustChangePassword, createdAt, hosted }
+ *  hosted: running online; signupsOpen: anyone can create an account
+ *  setupRequired: no admin account exists yet; webSetup: the private setup link can create one
+ *  notice: a message for the sign-in screen
+ *  backend, api (when ready): the signed-in person's jobs, and fetch for everything else
  */
 export function useSession() {
   const [state, setState] = useState({ status: 'loading' })
   const [authError, setAuthError] = useState('')
   const [signingIn, setSigningIn] = useState(false)
+  const stateRef = useRef(state)
+  stateRef.current = state
+  // Request helpers for the signed-in person. A 401 seen by an earlier session's helpers is ignored.
+  const clients = useRef(null)
 
-  const signedOut = useCallback((notice = '') => setState({ status: 'signedOut', notice }), [])
-  const needsSetup = useCallback(
-    (info = {}) => setState({ status: 'setup', hosted: Boolean(info.hosted), webSetup: Boolean(info.webSetup) }),
-    [],
-  )
-  const signedIn = useCallback(
-    (s) => {
-      if (!s?.authenticated) return signedOut()
-      setState({
-        status: 'ready',
-        user: { email: s.email, hosted: Boolean(s.hosted) },
-        backend: createApiBackend({ onUnauthorized: () => signedOut('Your session has ended. Sign in again.') }),
-      })
+  /** Signed out. What we know about the site is kept unless `info` (a session reply) says otherwise. */
+  const toSignedOut = useCallback((info = {}, notice = '') => {
+    clients.current = null
+    setState((prev) => ({
+      status: 'signedOut',
+      hosted: Boolean(info.hosted ?? prev.hosted),
+      signupsOpen: Boolean(info.signupsOpen ?? prev.signupsOpen),
+      setupRequired: Boolean(info.setupRequired),
+      webSetup: Boolean(info.webSetup ?? prev.webSetup),
+      notice,
+    }))
+  }, [])
+
+  /** Show what a session reply says: signed in (as whom) or signed out. */
+  const apply = useCallback(
+    (s, notice = '') => {
+      if (!s || typeof s !== 'object') throw new Error('The Job Tracker server sent an empty reply.')
+      if (!s.authenticated || !s.user) return toSignedOut(s, notice)
+      const user = userFrom(s)
+      if (clients.current?.userId !== user.id) {
+        const mine = { userId: user.id }
+        const ended = () => {
+          if (clients.current === mine) toSignedOut({}, SESSION_ENDED)
+        }
+        mine.backend = createApiBackend({ onUnauthorized: ended, userId: user.id })
+        mine.api = authedFetch(ended, user.id)
+        clients.current = mine
+      }
+      const { backend, api } = clients.current
+      setState({ status: 'ready', ...siteInfo(s), setupRequired: false, user, backend, api, notice: '' })
     },
-    [signedOut],
+    [toSignedOut],
   )
 
   useEffect(() => {
     let cancelled = false
     apiFetch('/api/session')
       .then((s) => {
-        if (cancelled) return
-        if (!s) throw new Error('The Job Tracker server sent an empty reply.')
-        if (s.setupRequired) needsSetup(s)
-        else signedIn(s)
+        if (!cancelled) apply(s)
       })
       .catch((err) => {
         if (!cancelled) setState({ status: 'error', message: err.message })
@@ -42,53 +104,172 @@ export function useSession() {
     return () => {
       cancelled = true
     }
-  }, [needsSetup, signedIn])
+  }, [apply])
 
+  /**
+   * Read the session again. Picks up changes made elsewhere (every tab shares the cookie): signed out
+   * in another tab, signed in there as someone else, your role changed, sign-ups opened or closed.
+   */
+  const refresh = useCallback(async () => {
+    const s = await apiFetch('/api/session')
+    if (!s || typeof s !== 'object') return
+    const prev = stateRef.current
+    const signedIn = Boolean(s.authenticated && s.user)
+    if (prev.status === 'ready') {
+      if (!signedIn) return toSignedOut(s, SESSION_ENDED)
+      if (s.user.id !== prev.user.id) return apply(s) // someone else signed in on this browser
+      const same = (cur) => cur.status === 'ready' && cur.user.id === s.user.id
+      setState((cur) => (same(cur) ? { ...cur, ...siteInfo(s), setupRequired: false, user: userFrom(s) } : cur))
+    } else if (!signedIn) {
+      setState((cur) => (cur.status === 'signedOut' ? { ...cur, ...siteInfo(s) } : cur))
+    }
+  }, [apply, toSignedOut])
+
+  /** While signed out: re-read what the site allows (e.g. whether sign-ups are open). Changes nothing else. */
+  const syncSiteInfo = useCallback(() => {
+    apiFetch('/api/session').then(
+      (s) => {
+        if (s && typeof s === 'object' && !s.authenticated) {
+          setState((cur) => (cur.status === 'signedOut' ? { ...cur, ...siteInfo(s) } : cur))
+        }
+      },
+      () => {}, // keep what we know
+    )
+  }, [])
+
+  // Coming back to this tab: the cookie is shared by every tab, so check it is still the same person.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && stateRef.current.status === 'ready') refresh().catch(() => {})
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [refresh])
+
+  /**
+   * Sign in, sign up or set up: on success the reply is the new session. Resolves to { ok: true }, or
+   * { ok: false, ...whatever onError(err) returns } after onError has shown why.
+   */
+  const authenticate = useCallback(
+    async (path, body, onError) => {
+      setAuthError('')
+      setSigningIn(true)
+      try {
+        apply(await apiFetch(path, { method: 'POST', body }))
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, ...onError(err) }
+      } finally {
+        setSigningIn(false)
+      }
+    },
+    [apply],
+  )
+
+  /** Resolves to true when signed in. */
   const signIn = useCallback(
-    async (email, password) => {
-      setAuthError('')
-      setSigningIn(true)
-      try {
-        signedIn(await apiFetch('/api/login', { method: 'POST', body: { email, password } }))
-        return true
-      } catch (err) {
-        if (err.status === 409) needsSetup(err.data || {})
-        else setAuthError(err.message)
-        return false
-      } finally {
-        setSigningIn(false)
-      }
-    },
-    [needsSetup, signedIn],
+    async (email, password) =>
+      (await authenticate('/api/login', { email, password }, (err) => setAuthError(err.message))).ok,
+    [authenticate],
   )
 
-  /** One-time setup in the browser (needs the server's JOB_TRACKER_SETUP_TOKEN). */
+  /**
+   * account: { name, email, username, password }. Resolves to { ok }; when one field was refused,
+   * also { field, message, suggestions, taken } for the form to show there (not as authError).
+   */
+  const signUp = useCallback(
+    (account) =>
+      authenticate('/api/signup', account, (err) => {
+        const refused = fieldError(err)
+        if (refused) return refused
+        setAuthError(err.message)
+        if (err.status === 403) syncSiteInfo() // sign-ups may have just been closed
+      }),
+    [authenticate, syncSiteInfo],
+  )
+
+  /** The first admin account, from the private one-time setup link (#setup=...). Resolves like signUp. */
   const createLogin = useCallback(
-    async (email, password, token) => {
-      setAuthError('')
-      setSigningIn(true)
-      try {
-        signedIn(await apiFetch('/api/setup', { method: 'POST', body: { email, password, token } }))
-        return true
-      } catch (err) {
-        if (err.status === 409) signedOut('A login already exists. Sign in with it.')
-        else setAuthError(err.message)
-        return false
-      } finally {
-        setSigningIn(false)
+    async (account, token) => {
+      const result = await authenticate('/api/setup', { ...account, token }, (err) => {
+        const refused = fieldError(err)
+        if (refused) return refused
+        setAuthError(err.status === 403 ? 'This setup link is not valid.' : err.message)
+        return { status: err.status }
+      })
+      if (result.status === 409) {
+        // Either someone set the site up meanwhile (then sign in), or e.g. the email is taken (the error says so).
+        const s = await apiFetch('/api/session').catch(() => null)
+        if (s && !s.authenticated && !s.setupRequired) {
+          setAuthError('')
+          toSignedOut(s, 'This site is already set up. Sign in with your account.')
+        }
       }
+      return result
     },
-    [signedIn, signedOut],
+    [authenticate, toSignedOut],
   )
 
+  /** Resolves once changed (other sessions are signed out, this one stays). Rejects with a readable message. */
+  const changePassword = useCallback(async (currentPassword, newPassword) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    await api('/api/password', { method: 'POST', body: { currentPassword, newPassword } })
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, mustChangePassword: false } } : cur))
+  }, [])
+
+  /** Resolves to the saved name. Rejects with the server's error (400 when the name isn't allowed). */
+  const changeName = useCallback(async (name) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/name', { method: 'POST', body: { name } })
+    const saved = String(res?.name ?? name)
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, name: saved } } : cur))
+    return saved
+  }, [])
+
+  /**
+   * Resolves to { username, changesLeft, nextChangeAt }. Rejects with the server's error: a 409
+   * carries { field: 'username', suggestions } in err.data, a 429 (no changes left) { nextChangeAt }.
+   */
+  const changeUsername = useCallback(async (username) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/username', { method: 'POST', body: { username } })
+    const saved = String(res?.username || username)
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, username: saved } } : cur))
+    return { username: saved, changesLeft: res?.changesLeft, nextChangeAt: res?.nextChangeAt ?? null }
+  }, [])
+
+  /** Resolves once signed out. Rejects, still signed in, when the server could not be told. */
   const signOut = useCallback(async () => {
     try {
       await apiFetch('/api/logout', { method: 'POST', body: {} })
-    } catch {
-      // signed out locally either way
+    } catch (err) {
+      if (err.status !== 401) throw err // 401: the session had already ended
     }
-    signedOut()
-  }, [signedOut])
+    toSignedOut({}, 'You have signed out.')
+    syncSiteInfo()
+  }, [syncSiteInfo, toSignedOut])
 
-  return { ...state, signIn, createLogin, signOut, authError, signingIn }
+  /** Clear the sign-in screen's messages (when switching between signing in and signing up). */
+  const clearAuthMessages = useCallback(() => {
+    setAuthError('')
+    setState((cur) => (cur.notice ? { ...cur, notice: '' } : cur))
+  }, [])
+
+  return {
+    ...state,
+    authError,
+    signingIn,
+    signIn,
+    signUp,
+    createLogin,
+    changePassword,
+    changeName,
+    changeUsername,
+    signOut,
+    refresh,
+    clearAuthMessages,
+  }
 }
