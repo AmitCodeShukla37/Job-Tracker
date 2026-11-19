@@ -1,0 +1,10 @@
+node_modules
+dist
+*.log
+.vercel
+
+# Your data and secrets: never commit these.
+data/
+.env
+.env.*
+!.env.example
