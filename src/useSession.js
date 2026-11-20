@@ -75,7 +75,7 @@ export function useSession() {
   /** Show what a session reply says: signed in (as whom) or signed out. */
   const apply = useCallback(
     (s, notice = '') => {
-      if (!s || typeof s !== 'object') throw new Error('The Job Tracker server sent an empty reply.')
+      if (!s || typeof s !== 'object') throw new Error('The Referwise server sent an empty reply.')
       if (!s.authenticated || !s.user) return toSignedOut(s, notice)
       const user = userFrom(s)
       if (clients.current?.userId !== user.id) {

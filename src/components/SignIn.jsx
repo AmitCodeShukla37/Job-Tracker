@@ -13,7 +13,7 @@ function Brand() {
       <span className="brand-mark large" aria-hidden="true">
         <Icon name="briefcase" size={26} />
       </span>
-      <h1>Job Tracker</h1>
+      <h1>Referwise</h1>
     </>
   )
 }

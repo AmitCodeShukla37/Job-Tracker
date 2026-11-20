@@ -65,6 +65,10 @@ async function startServer({ repo = memoryDb(), ...options } = {}) {
       get: (url) => request(url),
       post: (url, body = {}) => request(url, { method: 'POST', body }),
       del: (url) => request(url, { method: 'DELETE', body: {} }),
+      bytes: async (url) => {
+        const res = await fetch(base + url, { headers: cookie ? { Cookie: cookie } : {} })
+        return { status: res.status, buffer: Buffer.from(await res.arrayBuffer()) }
+      },
       login: (email, password = PASSWORD) => request('/api/login', { method: 'POST', body: { email, password } }),
       signup: (email, password = PASSWORD, username = email.split('@')[0].toLowerCase(), name = nameFor(email)) =>
         request('/api/signup', { method: 'POST', body: { name, email, username, password } }),
@@ -597,7 +601,7 @@ test('messages: only people connected by an accepted follow (either way) can cha
   await a.post(`/api/chats/${b.id}`, { body: 'Coffee?' })
   assert.deepEqual((await b.get(`/api/chats/${a.id}?after=${lastId}`)).json.messages.map((m) => m.body), ['Coffee?'])
   assert.equal((await b.post(`/api/chats/${a.id}`, { body: 'Sure' })).status, 200)
-  assert.deepEqual((await a.get('/api/chats')).json.chats[0].last, { body: 'Sure', at: (await a.get(`/api/chats/${b.id}`)).json.messages.at(-1).at, fromMe: false })
+  assert.deepEqual((await a.get('/api/chats')).json.chats[0].last, { body: 'Sure', at: (await a.get(`/api/chats/${b.id}`)).json.messages.at(-1).at, fromMe: false, deleted: false, file: null })
 
   // Bad input.
   for (const body of [{}, { body: '' }, { body: '   ' }, { body: 42 }, { body: 'x'.repeat(2001) }]) {
@@ -677,6 +681,230 @@ test('messages: older ones load page by page; sending is rate-limited; a usernam
   const nouser = s.browser()
   await nouser.login('nouser@example.com', 'a fine password 2026')
   assert.deepEqual([(await nouser.get('/api/chats')).status, (await nouser.get('/api/chats')).json.needsUsername], [403, true])
+})
+
+test('messages: edit your own within 10 minutes; the other side sees the change through ?since=', async (t) => {
+  let clock = Date.parse('2026-11-20T10:00:00.000Z')
+  const s = await startServer({ now: () => clock })
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  const sent = (await a.post(`/api/chats/${b.id}`, { body: 'See you at 5' })).json.message
+  const reply = (await b.post(`/api/chats/${a.id}`, { body: 'ok' })).json.message
+  const bobView = (await b.get(`/api/chats/${a.id}`)).json
+  assert.equal(typeof bobView.version, 'number')
+
+  clock += 9 * 60 * 1000 // 9 minutes later: still editable
+  const edited = await a.request(`/api/chats/${b.id}/messages/${sent.id}`, { method: 'PATCH', body: { body: 'See you at 6' } })
+  assert.equal(edited.status, 200)
+  assert.deepEqual([edited.json.message.body, Boolean(edited.json.message.editedAt), edited.json.message.version > sent.version], ['See you at 6', true, true])
+  const changes = (await b.get(`/api/chats/${a.id}?since=${bobView.version}`)).json
+  assert.deepEqual(changes.messages.map((m) => [m.id, m.body, Boolean(m.editedAt)]), [[sent.id, 'See you at 6', true]], 'only the change comes back')
+  assert.ok(changes.version > bobView.version)
+  assert.deepEqual((await b.get(`/api/chats/${a.id}?since=${changes.version}`)).json.messages, [], 'nothing new after that')
+
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${reply.id}`, { method: 'PATCH', body: { body: 'hacked' } })).status, 404, "not someone else's")
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${sent.id}`, { method: 'PATCH', body: { body: '  ' } })).status, 400)
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/abc`, { method: 'PATCH', body: { body: 'x' } })).status, 400)
+
+  clock += 2 * 60 * 1000 // 11 minutes after sending: too late
+  const late = await a.request(`/api/chats/${b.id}/messages/${sent.id}`, { method: 'PATCH', body: { body: 'See you at 7' } })
+  assert.deepEqual([late.status, late.json.editable], [403, false])
+  assert.match(late.json.error, /10 minutes/)
+  assert.equal((await b.get(`/api/chats/${a.id}`)).json.messages[0].body, 'See you at 6')
+
+  // A fresh message, but they no longer follow each other: no edits either.
+  const fresh = (await a.post(`/api/chats/${b.id}`, { body: 'one more' })).json.message
+  await a.post('/api/friends/unfollow', { userId: b.id })
+  const cannot = await a.request(`/api/chats/${b.id}/messages/${fresh.id}`, { method: 'PATCH', body: { body: 'changed' } })
+  assert.deepEqual([cannot.status, cannot.json.canMessage], [403, false])
+})
+
+test('messages: delete for everyone erases the text for both; delete for me and clear chat only affect you', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  const m1 = (await a.post(`/api/chats/${b.id}`, { body: 'first' })).json.message
+  const m2 = (await a.post(`/api/chats/${b.id}`, { body: 'oops, wrong chat' })).json.message
+  const m3 = (await b.post(`/api/chats/${a.id}`, { body: 'hello' })).json.message
+  const bobBefore = (await b.get(`/api/chats/${a.id}`)).json
+
+  // Delete for everyone: only your own; a tombstone stays in place for both, without the text.
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${m3.id}?for=everyone`, { method: 'DELETE' })).status, 403, "not bob's message")
+  const gone = await a.request(`/api/chats/${b.id}/messages/${m2.id}?for=everyone`, { method: 'DELETE' })
+  assert.deepEqual([gone.status, gone.json.message.deleted, gone.json.message.body], [200, true, ''])
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${m2.id}?for=everyone`, { method: 'DELETE' })).status, 200, 'deleting twice is fine')
+  const bobSees = (await b.get(`/api/chats/${a.id}?since=${bobBefore.version}`)).json.messages
+  assert.deepEqual(bobSees.map((m) => [m.id, m.deleted, m.body]), [[m2.id, true, '']])
+  assert.equal(JSON.stringify((await b.get(`/api/chats/${a.id}`)).json).includes('wrong chat'), false, 'the text is gone')
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${m2.id}`, { method: 'PATCH', body: { body: 'x' } })).status, 409, 'no editing a deleted message')
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${m1.id}?for=nobody`, { method: 'DELETE' })).status, 400)
+
+  // Delete for me: hidden only for bob; alice still sees it.
+  assert.equal((await b.request(`/api/chats/${a.id}/messages/${m1.id}?for=me`, { method: 'DELETE' })).status, 200)
+  assert.deepEqual((await b.get(`/api/chats/${a.id}`)).json.messages.map((m) => m.id), [m2.id, m3.id])
+  assert.deepEqual((await a.get(`/api/chats/${b.id}`)).json.messages.map((m) => m.id), [m1.id, m2.id, m3.id])
+  assert.equal((await b.request(`/api/chats/${a.id}/messages/999999?for=me`, { method: 'DELETE' })).status, 404)
+
+  // An unread message that gets deleted no longer counts as unread.
+  const m4 = (await a.post(`/api/chats/${b.id}`, { body: 'unread then deleted' })).json.message
+  assert.deepEqual((await b.get('/api/chats/unread')).json, { unread: 1 })
+  await a.request(`/api/chats/${b.id}/messages/${m4.id}?for=everyone`, { method: 'DELETE' })
+  assert.deepEqual((await b.get('/api/chats/unread')).json, { unread: 0 })
+  const preview = (await b.get('/api/chats')).json.chats[0].last
+  assert.deepEqual([preview.deleted, preview.body], [true, ''])
+
+  // Clear chat: bob's side empties, alice keeps everything; new messages show up again.
+  const cleared = await b.post(`/api/chats/${a.id}/clear`)
+  assert.equal(cleared.status, 200)
+  assert.deepEqual((await b.get(`/api/chats/${a.id}`)).json.messages, [])
+  assert.equal((await a.get(`/api/chats/${b.id}`)).json.messages.length, 4)
+  assert.deepEqual((await b.get('/api/chats')).json.chats.map((c) => [c.username, c.last]), [['alice', null]], 'still listed: they can message')
+  await a.post(`/api/chats/${b.id}`, { body: 'after the clear' })
+  assert.deepEqual((await b.get(`/api/chats/${a.id}`)).json.messages.map((m) => m.body), ['after the clear'])
+
+  // Cleared and no longer connected: the conversation leaves bob's list.
+  await b.post(`/api/chats/${a.id}/clear`)
+  await b.post('/api/friends/remove', { userId: a.id })
+  assert.deepEqual((await b.get('/api/chats')).json.chats, [])
+  assert.equal((await a.get('/api/chats')).json.chats.length, 1, "alice still has her copy")
+})
+
+// A file of `size` bytes that starts like a real file of that type.
+function fakeFile(type, size) {
+  const heads = {
+    'image/png': [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    'image/jpeg': [0xff, 0xd8, 0xff, 0xe0],
+    'application/pdf': [...Buffer.from('%PDF-1.7')],
+  }
+  const buf = Buffer.alloc(size)
+  for (let i = 0; i < size; i++) buf[i] = (i * 31 + 7) % 251
+  Buffer.from(heads[type] ?? []).copy(buf, 0)
+  return buf
+}
+
+/** Upload a whole file the way the browser does: start, then each 1 MB piece. */
+async function upload(who, toId, { name, type, data }) {
+  const start = await who.post(`/api/chats/${toId}/attachments`, { name, type, size: data.length })
+  if (start.status !== 200) return start
+  for (let i = 0; i < start.json.parts; i++) {
+    const piece = data.subarray(i * start.json.partSize, (i + 1) * start.json.partSize)
+    const put = await who.request(`/api/chats/${toId}/attachments/${start.json.attachmentId}/parts/${i}`, {
+      method: 'PUT',
+      raw: piece,
+      headers: { 'Content-Type': 'application/octet-stream' },
+    })
+    if (put.status !== 200) return put
+  }
+  return start
+}
+
+test('attachments: PDFs and images up to 5 MB travel in 1 MB pieces; only the two people can fetch them', async (t) => {
+  const s = await startServer({ attachmentQuota: 13 * 1024 * 1024 })
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  const c = await s.user('carol@example.com')
+  const png = fakeFile('image/png', 2.5 * 1024 * 1024)
+
+  const early = await a.post(`/api/chats/${b.id}/attachments`, { name: 'x.png', type: 'image/png', size: 10 })
+  assert.deepEqual([early.status, early.json.canMessage], [403, false], 'not connected yet')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+
+  // What is refused before anything is stored.
+  for (const [body, why] of [
+    [{ name: 'evil.svg', type: 'image/svg+xml', size: 100 }, 'svg'],
+    [{ name: 'a.exe', type: 'application/x-msdownload', size: 100 }, 'exe'],
+    [{ name: 'big.pdf', type: 'application/pdf', size: 5 * 1024 * 1024 + 1 }, 'over 5 MB'],
+    [{ name: 'empty.pdf', type: 'application/pdf', size: 0 }, 'empty'],
+  ]) {
+    assert.equal((await a.post(`/api/chats/${b.id}/attachments`, body)).status, 400, why)
+  }
+
+  // A 2.5 MB image: three pieces, sent with a caption.
+  const start = await upload(a, b.id, { name: '../../Screenshot\u0007 2026.png', type: 'image/png', data: png })
+  assert.equal(start.status, 200)
+  assert.deepEqual([start.json.parts, start.json.partSize], [3, 1024 * 1024])
+  const id = start.json.attachmentId
+  const piece = (who, i, data, type = 'application/octet-stream') =>
+    who.request(`/api/chats/${b.id}/attachments/${id}/parts/${i}`, { method: 'PUT', raw: data, headers: { 'Content-Type': type } })
+  assert.equal((await piece(a, 3, png.subarray(0, 10))).status, 400, 'no fourth piece')
+  assert.equal((await piece(a, 0, png.subarray(0, 10))).status, 400, 'wrong size')
+  assert.equal((await piece(a, 0, png.subarray(0, 1024 * 1024), 'text/plain')).status, 415, 'raw bytes only as octet-stream')
+  assert.equal((await c.request(`/api/chats/${a.id}/attachments/${id}/parts/0`, { method: 'PUT', raw: png.subarray(0, 1024 * 1024), headers: { 'Content-Type': 'application/octet-stream' } })).status, 404, 'carol: not her upload')
+
+  const sent = await a.post(`/api/chats/${b.id}`, { body: 'my screenshot', attachmentId: id })
+  assert.equal(sent.status, 200, sent.json?.error)
+  assert.deepEqual(sent.json.message.attachment, { id, name: '.._.._Screenshot 2026.png', type: 'image/png', size: png.length, parts: 3 })
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: id })).status, 409, 'a file is sent once')
+  assert.equal((await piece(a, 0, png.subarray(0, 1024 * 1024))).status, 409, 'and never changed afterwards')
+
+  // Bob fetches the three pieces and gets the exact file back; carol gets nothing.
+  const msg = (await b.get(`/api/chats/${a.id}`)).json.messages[0]
+  assert.deepEqual(msg.attachment.parts, 3)
+  const pieces = []
+  for (let i = 0; i < 3; i++) {
+    const got = await b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/${i}`)
+    assert.equal(got.status, 200)
+    pieces.push(got.buffer)
+  }
+  assert.equal(Buffer.concat(pieces).equals(png), true, 'byte for byte')
+  assert.equal((await c.bytes(`/api/chats/${a.id}/attachments/${id}/parts/0`)).status, 404)
+  assert.equal((await b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/7`)).status, 404)
+  assert.deepEqual((await b.get('/api/chats')).json.chats[0].last.file, { name: '.._.._Screenshot 2026.png', type: 'image/png' })
+
+  // A file that isn't what it claims, or isn't finished, can't be sent.
+  const fake = await upload(a, b.id, { name: 'photo.png', type: 'image/png', data: Buffer.from('this is not a png at all') })
+  const refused = await a.post(`/api/chats/${b.id}`, { attachmentId: fake.json.attachmentId })
+  assert.deepEqual([refused.status, /isn't a real PDF or image/.test(refused.json.error)], [400, true])
+  const half = await a.post(`/api/chats/${b.id}/attachments`, { name: 'doc.pdf', type: 'application/pdf', size: 2 * 1024 * 1024 })
+  const pdf = fakeFile('application/pdf', 2 * 1024 * 1024)
+  await a.request(`/api/chats/${b.id}/attachments/${half.json.attachmentId}/parts/0`, { method: 'PUT', raw: pdf.subarray(0, 1024 * 1024), headers: { 'Content-Type': 'application/octet-stream' } })
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: half.json.attachmentId })).status, 400, 'only half uploaded')
+  assert.equal((await b.post(`/api/chats/${a.id}`, { attachmentId: half.json.attachmentId })).status, 404, "bob can't send alice's upload")
+
+  // The name always ends in the real type's extension: a PDF named .html downloads as .html.pdf.
+  const renamed = await upload(a, b.id, { name: 'invoice.html', type: 'application/pdf', data: fakeFile('application/pdf', 2048) })
+  const renamedMsg = (await a.post(`/api/chats/${b.id}`, { attachmentId: renamed.json.attachmentId })).json.message
+  assert.equal(renamedMsg.attachment.name, 'invoice.html.pdf')
+
+  // Deleting for everyone erases the file; hiding or clearing takes it away from that side only.
+  const pdfStart = await upload(a, b.id, { name: 'resume.pdf', type: 'application/pdf', data: fakeFile('application/pdf', 300 * 1024) })
+  const pdfMsg = (await a.post(`/api/chats/${b.id}`, { attachmentId: pdfStart.json.attachmentId })).json.message
+  assert.equal(pdfMsg.body, '', 'no caption needed')
+  await b.request(`/api/chats/${a.id}/messages/${pdfMsg.id}?for=me`, { method: 'DELETE' })
+  assert.equal((await b.bytes(`/api/chats/${a.id}/attachments/${pdfStart.json.attachmentId}/parts/0`)).status, 404, 'hidden for bob')
+  assert.equal((await a.bytes(`/api/chats/${b.id}/attachments/${pdfStart.json.attachmentId}/parts/0`)).status, 200, 'alice still has it')
+  const deleted = await a.request(`/api/chats/${b.id}/messages/${sent.json.message.id}?for=everyone`, { method: 'DELETE' })
+  assert.deepEqual([deleted.json.message.deleted, deleted.json.message.attachment], [true, null])
+  assert.equal((await a.bytes(`/api/chats/${b.id}/attachments/${id}/parts/0`)).status, 404, 'the file is gone for both')
+  await a.post(`/api/chats/${b.id}/clear`)
+  assert.equal((await a.bytes(`/api/chats/${b.id}/attachments/${pdfStart.json.attachmentId}/parts/0`)).status, 404, 'cleared on her side')
+
+  // Everyone has a storage limit for the files they send (13 MB in this test; unsent uploads count too).
+  const big = fakeFile('application/pdf', 5 * 1024 * 1024)
+  for (let i = 0; i < 2; i++) {
+    const up = await upload(a, b.id, { name: `big${i}.pdf`, type: 'application/pdf', data: big })
+    assert.equal(up.status, 200)
+    assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: up.json.attachmentId })).status, 200)
+  }
+  const over = await a.post(`/api/chats/${b.id}/attachments`, { name: 'one-more.pdf', type: 'application/pdf', size: 3 * 1024 * 1024 })
+  assert.equal(over.status, 413)
+
+  // Cross-site uploads stay blocked, raw or not.
+  const crossSite = await a.request(`/api/chats/${b.id}/attachments/${id}/parts/0`, {
+    method: 'PUT',
+    raw: png.subarray(0, 10),
+    headers: { 'Content-Type': 'application/octet-stream', 'Sec-Fetch-Site': 'cross-site' },
+  })
+  assert.equal(crossSite.status, 403)
+  assert.equal((await a.request('/api/write', { method: 'POST', raw: 'x', headers: { 'Content-Type': 'application/octet-stream' } })).status, 415, 'raw bytes nowhere else')
 })
 
 // ---------------------------------------------------------------- admin

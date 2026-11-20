@@ -1,4 +1,4 @@
-// Data lives on the Job Tracker server (SQLite). Contract used by useJobStore:
+// Data lives on the Referwise server (SQLite). Contract used by useJobStore:
 //   subscribe(onData, onError) -> unsubscribe      onData({ revision, jobs, statuses })
 //   write({ upsert?, remove?, statuses? }) -> Promise
 import { applyChanges } from '../lib/changes.js'
@@ -16,10 +16,13 @@ export class ApiError extends Error {
  * tab has since signed in as someone else, the server refuses the request instead of applying it
  * to the wrong account.
  * signal: an AbortSignal; once aborted, the request rejects with the browser's AbortError.
+ * raw: bytes (a Blob or ArrayBuffer) to send as they are instead of a JSON body.
+ * binary: the reply is bytes; resolves to an ArrayBuffer.
  */
-export async function apiFetch(path, { method = 'GET', body, userId, signal } = {}) {
+export async function apiFetch(path, { method = 'GET', body, raw, binary = false, userId, signal } = {}) {
   const headers = {}
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (raw !== undefined) headers['Content-Type'] = 'application/octet-stream'
+  else if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (userId !== undefined) headers['X-Job-Tracker-User'] = String(userId)
   let res
   try {
@@ -27,13 +30,14 @@ export async function apiFetch(path, { method = 'GET', body, userId, signal } = 
       method,
       credentials: 'same-origin',
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body),
       signal,
     })
   } catch (err) {
     if (signal?.aborted) throw err
-    throw new ApiError("Can't reach the Job Tracker server. Is it still running?", 0)
+    throw new ApiError("Can't reach the Referwise server. Is it still running?", 0)
   }
+  if (binary && res.ok) return res.arrayBuffer()
   const text = res.status === 204 ? '' : await res.text().catch(() => '')
   let data = null
   if (text) {
@@ -43,7 +47,7 @@ export async function apiFetch(path, { method = 'GET', body, userId, signal } = 
       // e.g. an HTML page from some other program listening on the same port
       throw new ApiError(
         res.ok
-          ? `Got an unexpected reply from ${window.location.host}. Another program may be using this port: make sure Job Tracker is running, or try http://127.0.0.1:${window.location.port || 80}.`
+          ? `Got an unexpected reply from ${window.location.host}. Another program may be using this port: make sure Referwise is running, or try http://127.0.0.1:${window.location.port || 80}.`
           : `Request failed (${res.status}).`,
         res.status,
       )

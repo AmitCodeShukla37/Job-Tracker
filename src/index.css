@@ -1400,6 +1400,16 @@ button.chip:hover {
 .more-menu {
   position: relative;
 }
+.popover-menu.up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+.btn.btn-icon-sm {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+}
 .btn-icon {
   width: 36px;
   padding: 0;

@@ -237,7 +237,7 @@ export function Dashboard({ session }) {
             <span className="brand-mark" aria-hidden="true">
               <Icon name="briefcase" size={18} />
             </span>
-            <span>Job Tracker</span>
+            <span>Referwise</span>
           </div>
           <div className="topbar-actions">
             {onDashboard && (
@@ -398,6 +398,7 @@ export function Dashboard({ session }) {
         {page.name === 'messages' && (
           <MessagesPage
             api={api}
+            me={user.id}
             chatWith={page.chatWith ?? null}
             onChatWith={(userId) => setPage({ name: 'messages', chatWith: userId })}
             onOpenPerson={openPerson}

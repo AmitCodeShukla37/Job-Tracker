@@ -42,7 +42,7 @@ export function DataPanel({ user, jobs, statuses, statusById, onImport, onClose 
         <Icon name="server" size={20} />
         {user.role !== 'admin' ? (
           <div>
-            <strong>Stored on the Job Tracker server</strong>
+            <strong>Stored on the Referwise server</strong>
             <p>
               Signed in as {user.email}. Only you, and friends whose requests you accept, can see your jobs. You can
               export a copy below at any time.
@@ -73,14 +73,14 @@ export function DataPanel({ user, jobs, statuses, statusById, onImport, onClose 
           <button
             type="button"
             className="btn"
-            onClick={() => downloadFile(`job-tracker-backup-${dateStamp()}.json`, backupJson(jobs, statuses), 'application/json')}
+            onClick={() => downloadFile(`referwise-backup-${dateStamp()}.json`, backupJson(jobs, statuses), 'application/json')}
           >
             <Icon name="download" /> Backup (.json)
           </button>
           <button
             type="button"
             className="btn"
-            onClick={() => downloadFile(`job-tracker-${dateStamp()}.csv`, jobsCsv(jobs, statusById), 'text/csv;charset=utf-8')}
+            onClick={() => downloadFile(`referwise-${dateStamp()}.csv`, jobsCsv(jobs, statusById), 'text/csv;charset=utf-8')}
           >
             <Icon name="download" /> Spreadsheet (.csv)
           </button>

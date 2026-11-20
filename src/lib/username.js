@@ -7,7 +7,7 @@ export const USERNAME_MIN = 3
 export const USERNAME_MAX = 20
 
 const RESERVED = new Set([
-  'admin', 'administrator', 'root', 'support', 'help', 'system', 'jobtracker', 'api', 'null', 'undefined',
+  'admin', 'administrator', 'root', 'support', 'help', 'system', 'jobtracker', 'referwise', 'api', 'null', 'undefined',
   'me', 'you', 'everyone', 'owner',
 ])
 

@@ -1,4 +1,4 @@
-// Runs Job Tracker on your computer.  npm run dev  -> hot-reloading front end (Vite) on :5173
+// Runs Referwise on your computer.  npm run dev  -> hot-reloading front end (Vite) on :5173
 //                                     npm start    -> production build from dist/ on :3000
 // (On Vercel, api/index.js is used instead.)
 import http from 'node:http'
@@ -101,7 +101,7 @@ for (const [i, host] of hosts.entries()) {
 
 const shown = (h) => (h === '0.0.0.0' || h === '::' ? 'localhost' : h.includes(':') ? `[${h}]` : h)
 const url = !process.env.HOST && bound.length === hosts.length ? `http://localhost:${port}` : `http://${shown(bound[0])}:${port}`
-console.log(`\n  Job Tracker ${dev ? '(dev) ' : ''}running at ${url}`)
+console.log(`\n  Referwise ${dev ? '(dev) ' : ''}running at ${url}`)
 console.log(`  Database: ${database.label}`)
 if (!hasAdmin) console.log('  No admin yet: run "npm run set-password" to create your admin login.')
 console.log('')

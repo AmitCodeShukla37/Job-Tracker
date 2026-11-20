@@ -186,6 +186,52 @@ export const MIGRATIONS = [
     'CREATE INDEX messages_pair ON messages (sender_id, recipient_id, id)',
     'CREATE INDEX messages_unread ON messages (recipient_id, read_at)',
   ],
+  // 7: editing and deleting messages, and clearing a conversation on one side. Every change to a
+  // message gets a new, higher version, so an open conversation can ask for "everything since".
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:7', datetime('now'))",
+    'ALTER TABLE messages ADD COLUMN edited_at TEXT',
+    'ALTER TABLE messages ADD COLUMN deleted_at TEXT',
+    'ALTER TABLE messages ADD COLUMN version INTEGER NOT NULL DEFAULT 0',
+    'UPDATE messages SET version = id',
+    'CREATE INDEX messages_version ON messages (version)',
+    `CREATE TABLE message_hides (
+       user_id    INTEGER NOT NULL,
+       message_id INTEGER NOT NULL,
+       PRIMARY KEY (user_id, message_id)
+     ) STRICT`,
+    `CREATE TABLE chat_clears (
+       user_id  INTEGER NOT NULL,
+       other_id INTEGER NOT NULL,
+       up_to    INTEGER NOT NULL,
+       PRIMARY KEY (user_id, other_id)
+     ) STRICT`,
+  ],
+  // 8: files attached to messages (PDFs and images up to 5 MB), kept in 1 MB pieces. A file is
+  // uploaded first and becomes part of a message when that message is sent (sent_at).
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:8', datetime('now'))",
+    `CREATE TABLE attachments (
+       id           INTEGER PRIMARY KEY AUTOINCREMENT,
+       uploader_id  INTEGER NOT NULL,
+       recipient_id INTEGER NOT NULL,
+       name         TEXT NOT NULL,
+       type         TEXT NOT NULL,
+       size         INTEGER NOT NULL,
+       parts        INTEGER NOT NULL,
+       created_at   TEXT NOT NULL,
+       sent_at      TEXT
+     ) STRICT`,
+    'CREATE INDEX attachments_uploader ON attachments (uploader_id, sent_at)',
+    `CREATE TABLE attachment_parts (
+       attachment_id INTEGER NOT NULL,
+       part          INTEGER NOT NULL,
+       data          BLOB NOT NULL,
+       PRIMARY KEY (attachment_id, part)
+     ) STRICT`,
+    'ALTER TABLE messages ADD COLUMN attachment_id INTEGER',
+    'CREATE UNIQUE INDEX messages_attachment ON messages (attachment_id) WHERE attachment_id IS NOT NULL',
+  ],
 ]
 
 // Two people may message each other while one follows the other (accepted) and neither has blocked
@@ -194,6 +240,35 @@ const CAN_MESSAGE = `EXISTS (SELECT 1 FROM connections WHERE status = 'accepted'
   AND NOT EXISTS (SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?))`
 const canMessageArgs = (a, b) => [a, b, b, a, a, b, b, a]
 const PREVIEW_MAX = 140 // characters of the last message shown in the conversation list
+
+// Messages between two people (args: pairArgs(a, b)), and the ones `me` can see: not cleared from their
+// side of the chat and not hidden with "delete for me" (args: visibleArgs(me, other)).
+const PAIR = '((m.sender_id = ? AND m.recipient_id = ?) OR (m.sender_id = ? AND m.recipient_id = ?))'
+const pairArgs = (a, b) => [a, b, b, a]
+const VISIBLE = `m.id > coalesce((SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?), 0)
+  AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = ? AND h.message_id = m.id)`
+const visibleArgs = (me, other) => [me, other, me]
+const MESSAGE_COLUMNS = `m.id, m.sender_id, m.body, m.created_at, m.edited_at, m.deleted_at, m.version,
+  a.id AS att_id, a.name AS att_name, a.type AS att_type, a.size AS att_size, a.parts AS att_parts`
+const MESSAGES_FROM = 'messages m LEFT JOIN attachments a ON a.id = m.attachment_id'
+// RETURNING can't use a table alias.
+const RETURNED_COLUMNS = 'id, sender_id, body, created_at, edited_at, deleted_at, version'
+const NEXT_VERSION = '(SELECT coalesce(max(version), 0) + 1 FROM messages)'
+
+/** A message as `me` sees it. A deleted one keeps its place but has no text. */
+const toMessage = (me) => (r) => ({
+  id: Number(r.id),
+  fromMe: Number(r.sender_id) === me,
+  body: r.deleted_at == null ? String(r.body) : '',
+  at: String(r.created_at),
+  editedAt: r.edited_at == null ? null : String(r.edited_at),
+  deleted: r.deleted_at != null,
+  version: Number(r.version),
+  attachment:
+    r.att_id == null || r.deleted_at != null
+      ? null
+      : { id: Number(r.att_id), name: String(r.att_name), type: String(r.att_type), size: Number(r.att_size), parts: Number(r.att_parts) },
+})
 
 const BUMP_USERNAMES = `INSERT INTO meta (key, value) VALUES ('usernamesVersion', '1')
   ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
@@ -475,6 +550,16 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             { sql: 'DELETE FROM connections WHERE viewer_id = ? OR owner_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM username_changes WHERE user_id = ?', args: [userId] },
+            {
+              sql: 'DELETE FROM message_hides WHERE user_id = ? OR message_id IN (SELECT id FROM messages WHERE sender_id = ? OR recipient_id = ?)',
+              args: [userId, userId, userId],
+            },
+            { sql: 'DELETE FROM chat_clears WHERE user_id = ? OR other_id = ?', args: [userId, userId] },
+            {
+              sql: 'DELETE FROM attachment_parts WHERE attachment_id IN (SELECT id FROM attachments WHERE uploader_id = ? OR recipient_id = ?)',
+              args: [userId, userId],
+            },
+            { sql: 'DELETE FROM attachments WHERE uploader_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM users WHERE id = ?', args: [userId] },
             BUMP_USERNAMES,
@@ -759,52 +844,243 @@ export function openDatabase({ url, authToken, remote = false, file }) {
     /** May a and b message each other right now? */
     canMessage: (a, b) => run(async () => Number((await one(`SELECT ${CAN_MESSAGE} AS ok`, canMessageArgs(a, b))).ok) === 1),
 
-    /** Store a message, but only if `from` may message `to` at this moment (one atomic statement). null if not. */
-    sendMessage: (from, to, body, at) =>
+    /**
+     * Store a message, but only if `from` may message `to` at this moment, with the file they uploaded
+     * for it (attachmentId, unsent) if any. Atomic. The stored message, or null if it can't be sent.
+     */
+    sendMessage: (from, to, body, at, attachmentId = null) =>
       run(async () => {
+        const fileReady = 'AND EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND recipient_id = ? AND sent_at IS NULL)'
+        const statements = [
+          {
+            sql: `INSERT INTO messages (sender_id, recipient_id, body, created_at, version, attachment_id)
+                  SELECT ?, ?, ?, ?, ${NEXT_VERSION}, ? WHERE ${CAN_MESSAGE} ${attachmentId == null ? '' : fileReady}
+                  RETURNING id`,
+            args: [from, to, body, at, attachmentId, ...canMessageArgs(from, to), ...(attachmentId == null ? [] : [attachmentId, from, to])],
+          },
+        ]
+        if (attachmentId != null) {
+          statements.push({
+            sql: 'UPDATE attachments SET sent_at = ? WHERE id = ? AND sent_at IS NULL AND EXISTS (SELECT 1 FROM messages WHERE attachment_id = ?)',
+            args: [at, attachmentId, attachmentId],
+          })
+        }
+        const [inserted] = await client.batch(statements, 'write')
+        const id = inserted.rows[0]?.id
+        if (id == null) return null
+        return toMessage(from)(await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, [Number(id)]))
+      }),
+
+    // ----- attachments -----
+    /**
+     * Start an upload: { result: 'ok', id } or 'cannot' (can't message them) or 'quota' (would go over
+     * `quota` bytes of files sent). Unsent uploads older than staleBefore are thrown away first.
+     */
+    createAttachment: ({ uploader, recipient, name, type, size, parts, at, staleBefore, quota }) =>
+      run(async () => {
+        const stale = 'SELECT id FROM attachments WHERE sent_at IS NULL AND created_at < ?'
+        await client.batch(
+          [
+            { sql: `DELETE FROM attachment_parts WHERE attachment_id IN (${stale})`, args: [staleBefore] },
+            { sql: 'DELETE FROM attachments WHERE sent_at IS NULL AND created_at < ?', args: [staleBefore] },
+          ],
+          'write',
+        )
+        const used = Number((await one('SELECT coalesce(sum(size), 0) AS n FROM attachments WHERE uploader_id = ?', [uploader])).n)
+        if (used + size > quota) return { result: 'quota', used }
         const { rows } = await client.execute({
-          sql: `INSERT INTO messages (sender_id, recipient_id, body, created_at) SELECT ?, ?, ?, ? WHERE ${CAN_MESSAGE} RETURNING id`,
-          args: [from, to, body, at, ...canMessageArgs(from, to)],
+          sql: `INSERT INTO attachments (uploader_id, recipient_id, name, type, size, parts, created_at)
+                SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${CAN_MESSAGE} RETURNING id`,
+          args: [uploader, recipient, name, type, size, parts, at, ...canMessageArgs(uploader, recipient)],
         })
-        return rows[0] ? { id: Number(rows[0].id), fromMe: true, body, at } : null
+        return rows[0] ? { result: 'ok', id: Number(rows[0].id) } : { result: 'cannot' }
+      }),
+
+    /** An upload's details and progress: what has arrived, and the first bytes (to check the file type). */
+    attachmentStatus: (id) =>
+      run(async () => {
+        const r = await one(
+          `SELECT a.*, (SELECT count(*) FROM attachment_parts p WHERE p.attachment_id = a.id) AS have,
+                  (SELECT coalesce(sum(length(p.data)), 0) FROM attachment_parts p WHERE p.attachment_id = a.id) AS bytes,
+                  (SELECT substr(p.data, 1, 1024) FROM attachment_parts p WHERE p.attachment_id = a.id AND p.part = 0) AS head
+           FROM attachments a WHERE a.id = ?`,
+          [id],
+        )
+        if (!r) return null
+        return {
+          id: Number(r.id),
+          uploaderId: Number(r.uploader_id),
+          recipientId: Number(r.recipient_id),
+          name: String(r.name),
+          type: String(r.type),
+          size: Number(r.size),
+          parts: Number(r.parts),
+          sentAt: r.sent_at == null ? null : String(r.sent_at),
+          have: Number(r.have),
+          bytes: Number(r.bytes),
+          head: r.head == null ? null : Buffer.from(r.head),
+        }
+      }),
+
+    /** Store one piece of an upload (only the uploader's, and only before it is sent). False if refused. */
+    storeAttachmentPart: (uploader, id, part, data) =>
+      run(async () => {
+        const result = await client.execute({
+          sql: `INSERT INTO attachment_parts (attachment_id, part, data)
+                SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND sent_at IS NULL AND ? < parts)
+                ON CONFLICT (attachment_id, part) DO UPDATE SET data = excluded.data`,
+          args: [id, part, new Uint8Array(data), id, uploader, part],
+        })
+        return result.rowsAffected === 1
       }),
 
     /**
-     * The conversation between me and other: the newest `limit` messages (or older ones, before an id),
-     * or every message after an id (for polling). Marks the ones they sent me as read.
-     * { messages: [{ id, fromMe, body, at }] oldest first, hasMore, seenUpTo: the last of mine they've read }
+     * One piece of a file in a message between me and other, if me can still see that message (not
+     * deleted, not cleared or hidden on their side). null otherwise.
      */
-    readConversation: (me, other, { after = null, before = null, at, limit = 50 }) =>
+    readAttachmentPart: (me, other, id, part) =>
       run(async () => {
-        const pair = '((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))'
-        const columns = 'SELECT id, sender_id, body, created_at FROM messages'
+        const r = await one(
+          `SELECT p.data FROM attachment_parts p
+           JOIN messages m ON m.attachment_id = p.attachment_id
+           WHERE p.attachment_id = ? AND p.part = ? AND m.deleted_at IS NULL AND ${PAIR} AND ${VISIBLE}`,
+          [id, part, ...pairArgs(me, other), ...visibleArgs(me, other)],
+        )
+        return r ? Buffer.from(r.data) : null
+      }),
+
+    /**
+     * The conversation between me and other, as me sees it: the newest `limit` messages, older ones
+     * (before an id), or everything that is new or changed since a version (for polling). Marks the
+     * ones they sent me as read.
+     * { messages (oldest first), hasMore, seenUpTo (the last of mine they've read), version, clearedUpTo }
+     */
+    readConversation: (me, other, { since = null, after = null, before = null, at, limit = 50 }) =>
+      run(async () => {
+        const from = `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE ${PAIR} AND ${VISIBLE}`
+        const base = [...pairArgs(me, other), ...visibleArgs(me, other)]
         let select
-        if (after != null) select = { sql: `${columns} WHERE ${pair} AND id > ? ORDER BY id LIMIT 500`, args: [me, other, other, me, after] }
-        else if (before != null) select = { sql: `${columns} WHERE ${pair} AND id < ? ORDER BY id DESC LIMIT ?`, args: [me, other, other, me, before, limit + 1] }
-        else select = { sql: `${columns} WHERE ${pair} ORDER BY id DESC LIMIT ?`, args: [me, other, other, me, limit + 1] }
-        const [, found, seen] = await client.batch(
+        if (since != null) select = { sql: `${from} AND m.version > ? ORDER BY m.id LIMIT 1000`, args: [...base, since] }
+        else if (after != null) select = { sql: `${from} AND m.id > ? ORDER BY m.id LIMIT 500`, args: [...base, after] }
+        else if (before != null) select = { sql: `${from} AND m.id < ? ORDER BY m.id DESC LIMIT ?`, args: [...base, before, limit + 1] }
+        else select = { sql: `${from} ORDER BY m.id DESC LIMIT ?`, args: [...base, limit + 1] }
+        const [, found, seen, cursor] = await client.batch(
           [
             { sql: 'UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL', args: [at, me, other] },
             select,
             { sql: 'SELECT max(id) AS id FROM messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NOT NULL', args: [me, other] },
+            {
+              sql: `SELECT (SELECT coalesce(max(m.version), 0) FROM messages m WHERE ${PAIR}) AS version,
+                           coalesce((SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?), 0) AS cleared`,
+              args: [...pairArgs(me, other), me, other],
+            },
           ],
           'write',
         )
-        let messages = found.rows.map((r) => ({ id: Number(r.id), fromMe: Number(r.sender_id) === me, body: String(r.body), at: String(r.created_at) }))
+        let messages = found.rows.map(toMessage(me))
         let hasMore = false
-        if (after == null) {
+        if (since == null && after == null) {
           hasMore = messages.length > limit
           messages = messages.slice(0, limit).reverse()
         }
-        return { messages, hasMore, seenUpTo: seen.rows[0]?.id == null ? null : Number(seen.rows[0].id) }
+        return {
+          messages,
+          hasMore,
+          seenUpTo: seen.rows[0]?.id == null ? null : Number(seen.rows[0].id),
+          version: Number(cursor.rows[0].version),
+          clearedUpTo: Number(cursor.rows[0].cleared),
+        }
       }),
 
     /**
-     * Everyone `me` can message, plus anyone they have messages with; never anyone blocked either way.
-     * [{ userId, username, name, canMessage, unread, last: { body, at, fromMe } | null }], newest first.
+     * Change the text of your own message, if it was sent at or after `notBefore` and you may still
+     * message them. { result: 'ok', message } or { result: 'missing' | 'deleted' | 'late' | 'cannot' }.
+     */
+    editMessage: (me, other, id, body, at, notBefore) =>
+      run(async () => {
+        const current = await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ? AND m.sender_id = ? AND m.recipient_id = ?`, [id, me, other])
+        if (!current) return { result: 'missing' }
+        if (current.deleted_at != null) return { result: 'deleted' }
+        if (String(current.created_at) < notBefore) return { result: 'late' }
+        if (String(current.body) === body) return { result: 'ok', message: toMessage(me)(current) }
+        // The same conditions again in the update itself, so nothing can slip in between.
+        const { rows } = await client.execute({
+          sql: `UPDATE messages SET body = ?, edited_at = ?, version = ${NEXT_VERSION}
+                WHERE id = ? AND sender_id = ? AND recipient_id = ? AND deleted_at IS NULL AND created_at >= ? AND ${CAN_MESSAGE}
+                RETURNING ${RETURNED_COLUMNS}`,
+          args: [body, at, id, me, other, notBefore, ...canMessageArgs(me, other)],
+        })
+        if (!rows[0]) return { result: 'cannot' }
+        return { result: 'ok', message: toMessage(me)(await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, [id])) }
+      }),
+
+    /** Delete your own message for both of you: its text and file are erased. { result: 'ok', message } | 'not-yours' | 'missing'. */
+    deleteMessage: (me, other, id, at) =>
+      run(async () => {
+        const mine = 'SELECT attachment_id FROM messages WHERE id = ? AND sender_id = ? AND recipient_id = ? AND deleted_at IS NULL'
+        const [, , updated] = await client.batch(
+          [
+            { sql: `DELETE FROM attachment_parts WHERE attachment_id = (${mine})`, args: [id, me, other] },
+            { sql: `DELETE FROM attachments WHERE id = (${mine})`, args: [id, me, other] },
+            {
+              sql: `UPDATE messages SET body = '', deleted_at = ?, edited_at = NULL, attachment_id = NULL, version = ${NEXT_VERSION}
+                    WHERE id = ? AND sender_id = ? AND recipient_id = ? AND deleted_at IS NULL
+                    RETURNING ${RETURNED_COLUMNS}`,
+              args: [at, id, me, other],
+            },
+          ],
+          'write',
+        )
+        if (updated.rows[0]) return { result: 'ok', message: toMessage(me)(updated.rows[0]) }
+        const existing = await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ? AND ${PAIR}`, [id, ...pairArgs(me, other)])
+        if (!existing) return { result: 'missing' }
+        if (Number(existing.sender_id) !== me) return { result: 'not-yours' }
+        return { result: 'ok', message: toMessage(me)(existing) } // already deleted
+      }),
+
+    /** Hide one message from `me` only ("delete for me"). False if there is no such message between them. */
+    hideMessage: (me, other, id, at) =>
+      run(async () => {
+        if (!(await one(`SELECT 1 AS ok FROM messages m WHERE m.id = ? AND ${PAIR}`, [id, ...pairArgs(me, other)]))) return false
+        await client.batch(
+          [
+            { sql: 'INSERT INTO message_hides (user_id, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING', args: [me, id] },
+            { sql: 'UPDATE messages SET read_at = ? WHERE id = ? AND recipient_id = ? AND read_at IS NULL', args: [at, id, me] },
+          ],
+          'write',
+        )
+        return true
+      }),
+
+    /** Clear the conversation on `me`'s side only: everything up to now disappears for them. Returns the last cleared id. */
+    clearChat: (me, other, at) =>
+      run(async () => {
+        const [, , cleared] = await client.batch(
+          [
+            {
+              sql: `INSERT INTO chat_clears (user_id, other_id, up_to)
+                    SELECT ?, ?, coalesce(max(m.id), 0) FROM messages m WHERE ${PAIR}
+                    ON CONFLICT (user_id, other_id) DO UPDATE SET up_to = max(chat_clears.up_to, excluded.up_to)`,
+              args: [me, other, ...pairArgs(me, other)],
+            },
+            { sql: 'UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL', args: [at, me, other] },
+            { sql: 'SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?', args: [me, other] },
+          ],
+          'write',
+        )
+        return Number(cleared.rows[0]?.up_to ?? 0)
+      }),
+
+    /**
+     * Everyone `me` can message, plus anyone they still have messages with (that they can see); never
+     * anyone blocked either way. [{ userId, username, name, canMessage, unread, last: { body, at, fromMe,
+     * deleted } | null }], newest conversation first.
      */
     listChats: (me) =>
       run(async () => {
+        // The same visibility rule as VISIBLE, written for the person u in this query.
+        const visibleToMe = `m.id > coalesce((SELECT up_to FROM chat_clears cc WHERE cc.user_id = :me AND cc.other_id = u.id), 0)
+                 AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = :me AND h.message_id = m.id)`
         const { rows } = await client.execute({
           sql: `WITH partners AS (
                    SELECT owner_id AS other FROM connections WHERE viewer_id = :me AND status = 'accepted'
@@ -815,36 +1091,54 @@ export function openDatabase({ url, authToken, remote = false, file }) {
                  SELECT u.id, u.username, u.name,
                         EXISTS (SELECT 1 FROM connections c WHERE c.status = 'accepted'
                                   AND ((c.viewer_id = :me AND c.owner_id = u.id) OR (c.viewer_id = u.id AND c.owner_id = :me))) AS connected,
-                        (SELECT count(*) FROM messages m WHERE m.sender_id = u.id AND m.recipient_id = :me AND m.read_at IS NULL) AS unread,
-                        lm.body AS last_body, lm.created_at AS last_at, lm.sender_id AS last_sender
+                        (SELECT count(*) FROM messages m WHERE m.sender_id = u.id AND m.recipient_id = :me
+                           AND m.read_at IS NULL AND m.deleted_at IS NULL AND ${visibleToMe}) AS unread,
+                        lm.body AS last_body, lm.created_at AS last_at, lm.sender_id AS last_sender, lm.deleted_at AS last_deleted,
+                        la.name AS last_file_name, la.type AS last_file_type
                  FROM partners p
                  JOIN users u ON u.id = p.other
                  LEFT JOIN messages lm ON lm.id = (SELECT max(m.id) FROM messages m
-                                                   WHERE (m.sender_id = :me AND m.recipient_id = u.id) OR (m.sender_id = u.id AND m.recipient_id = :me))
+                                                   WHERE ((m.sender_id = :me AND m.recipient_id = u.id) OR (m.sender_id = u.id AND m.recipient_id = :me))
+                                                     AND ${visibleToMe})
+                 LEFT JOIN attachments la ON la.id = lm.attachment_id
                  WHERE u.id <> :me AND u.username IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = :me))`,
           args: { me },
         })
-        const chats = rows.map((r) => ({
-          userId: Number(r.id),
-          username: String(r.username),
-          name: String(r.name ?? ''),
-          canMessage: Number(r.connected) === 1,
-          unread: Number(r.unread),
-          last: r.last_at == null ? null : { body: [...String(r.last_body)].slice(0, PREVIEW_MAX).join(''), at: String(r.last_at), fromMe: Number(r.last_sender) === me },
-        }))
+        const chats = rows
+          .map((r) => ({
+            userId: Number(r.id),
+            username: String(r.username),
+            name: String(r.name ?? ''),
+            canMessage: Number(r.connected) === 1,
+            unread: Number(r.unread),
+            last:
+              r.last_at == null
+                ? null
+                : {
+                    body: r.last_deleted == null ? [...String(r.last_body)].slice(0, PREVIEW_MAX).join('') : '',
+                    at: String(r.last_at),
+                    fromMe: Number(r.last_sender) === me,
+                    deleted: r.last_deleted != null,
+                    file: r.last_file_name == null ? null : { name: String(r.last_file_name), type: String(r.last_file_type) },
+                  },
+          }))
+          // A conversation you cleared with someone you can't message any more has nothing left to show.
+          .filter((c) => c.canMessage || c.last)
         // Newest conversation first; people you haven't messaged yet after them, by name.
         const label = (c) => (c.name || c.username).toLocaleLowerCase()
         return chats.sort((a, b) => (b.last?.at ?? '').localeCompare(a.last?.at ?? '') || label(a).localeCompare(label(b)))
       }),
 
-    /** Messages waiting for `me` to read (from anyone not blocked either way). */
+    /** Messages waiting for `me` to read: not deleted, not hidden or cleared, from anyone not blocked either way. */
     unreadMessages: (me) =>
       run(async () =>
         Number(
           (
             await one(
-              `SELECT count(*) AS n FROM messages m WHERE m.recipient_id = ? AND m.read_at IS NULL
+              `SELECT count(*) AS n FROM messages m WHERE m.recipient_id = ? AND m.read_at IS NULL AND m.deleted_at IS NULL
+                 AND m.id > coalesce((SELECT up_to FROM chat_clears c WHERE c.user_id = m.recipient_id AND c.other_id = m.sender_id), 0)
+                 AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = m.recipient_id AND h.message_id = m.id)
                  AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = m.recipient_id AND b.blocked_id = m.sender_id)
                                                         OR (b.blocker_id = m.sender_id AND b.blocked_id = m.recipient_id))`,
               [me],

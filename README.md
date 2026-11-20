@@ -1,6 +1,6 @@
-# Job Tracker
+# Referwise
 
-A job-application tracker where everyone has a private dashboard and profile. People find each other by username and can follow one another, Instagram-style: once you accept someone's follow request, they can see your applications, read-only. The site owner manages accounts in Admin mode. Runs on your own computer, or online for free with **Vercel + Turso** (hosted SQLite).
+Track your job applications and referrals, together with the people you follow. Everyone has a private dashboard and profile. People find each other by username and can follow one another, Instagram-style: once you accept someone's follow request, they can see your applications, read-only. The site owner manages accounts in Admin mode. Runs on your own computer, or online for free with **Vercel + Turso** (hosted SQLite).
 
 **What it does**
 
@@ -38,7 +38,14 @@ A job-application tracker where everyone has a private dashboard and profile. Pe
 
 - You can message someone while either of you follows the other (the follow request has been accepted) and neither has blocked the other. Use **Message** on their profile or in your Followers / Following lists, or open **Messages**.
 - **Messages** lists your conversations, newest first, with unread counts; the badge in the navigation shows how many are unread. An open conversation picks up new messages within a few seconds, and shows **Seen** once they've read your last message.
-- Enter sends; Shift+Enter starts a new line. Messages can be up to 2,000 characters.
+- Enter sends; Shift+Enter starts a new line. Messages can be up to 2,000 characters. The **emoji** button adds emoji (your recent ones come first); a message of just one to three emoji is shown large.
+- **Attach** a PDF or an image (PNG, JPG, GIF, WebP) up to **5 MB** with the paperclip, by pasting, or by dropping it on the conversation, with an optional caption. Images show in the conversation (click for full size); PDFs show as a card with Download. Files travel in 1 MB pieces (Vercel limits each request to 4.5 MB), the server checks that a file really is the type it claims, and each person can have up to 100 MB of files sent.
+- Each message has a **⋯** menu:
+  - **Edit** your own message for **10 minutes** after sending it; both of you see it marked *edited*.
+  - **Delete for everyone** (your own messages): its text and file are erased, and both of you see *This message was deleted*.
+  - **Delete for me** (any message): it disappears for you only.
+- **Clear chat** (the conversation's **⋯** menu) empties it for you only; the other person keeps their copy.
+- Edits and deletions reach the other person's open conversation within a few seconds, like new messages.
 - If neither of you follows the other any more, the conversation stays readable but nobody can send until one of you follows again. Blocking hides it from both of you. Deleting an account deletes its messages.
 - Only the two of you can read a conversation; the admin can't.
 
@@ -70,7 +77,7 @@ For everyday use, run `npm run build` once (and after each update), then `npm st
 ## Put it online for free (Vercel + Turso)
 
 1. **Push this repository to GitHub.**
-2. **Create the Vercel project.** At [vercel.com](https://vercel.com), sign up with GitHub (the Hobby plan is free), choose **Add New… → Project**, import **Job-Tracker** and click **Deploy**.
+2. **Create the Vercel project.** At [vercel.com](https://vercel.com), sign up with GitHub (the Hobby plan is free), choose **Add New… → Project**, import this repository (**Job-Tracker** on GitHub) and click **Deploy**.
 3. **Connect the database.** In the project's **Storage** tab, create a **Turso** database (free plan) and connect it to the project. Leave "Create database branch" unticked and the prefix empty.
 4. **Add two secrets.** On your computer, run `npm run pepper` twice. In Vercel, go to **Settings → Environment Variables** and add:
    - `JOB_TRACKER_PEPPER` set to the first value. Also save it in your password manager.
@@ -102,7 +109,8 @@ If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIV
 - **Following and blocking**:
   - Access to someone's applications is checked against the database on every request, so unfollowing, removing a follower or blocking takes effect immediately.
   - Followers never see your notes or your status history, and nobody else ever sees your email.
-  - Whether two people may message each other is checked in the same database statement that stores the message.
+  - Whether two people may message each other is checked in the same database statement that stores the message (or the edit).
+  - Chat files are only ever sent to the two people in the conversation, and only while they can see the message; a file's first bytes must match its type (PDF or PNG/JPG/GIF/WebP; no SVG or anything that could run code).
 - **Usernames**:
   - Unique (enforced by the database).
   - Availability checks first go through a **Bloom filter**, so most "is this free?" questions need only a tiny version read instead of a username lookup. A "maybe taken" answer is always confirmed by the database, so the filter can't wrongly refuse or allow a name.

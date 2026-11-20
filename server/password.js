@@ -39,7 +39,7 @@ const COMMON = new Set([
   '123456789012', '1234567890123', '12345678901234', '123456123456', '111111111111', '000000000000', '123123123123',
   'qwertyuiop12', 'qwerty123456', 'qwertyuiop123', '1q2w3e4r5t6y', '1qaz2wsx3edc', 'abcdefghijkl', 'abcd12345678',
   'iloveyou1234', 'welcome12345', 'letmein12345', 'administrator', 'changeme1234', 'zaq12wsxcde3', 'asdfghjkl123',
-  'jobtracker123', 'jobtracker1234', 'qwertyuiopasdfghjkl', 'trustno1trustno1', 'superman1234', 'football1234',
+  'jobtracker123', 'jobtracker1234', 'referwise123', 'referwise1234', 'qwertyuiopasdfghjkl', 'trustno1trustno1', 'superman1234', 'football1234',
 ])
 
 /** Why a new password is not acceptable, or null when it is fine. */

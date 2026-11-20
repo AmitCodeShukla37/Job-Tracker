@@ -53,30 +53,54 @@ export function useDismiss(open, setOpen, rootRef, buttonRef) {
   }
 }
 
-/** A "⋯" button with a small menu. items: [{ label, icon?, danger?, onSelect }] */
-export function MoreMenu({ label, items }) {
+/** Pixels between an element's bottom and the bottom of the box that clips it (a scrolling box, or the window). */
+function roomBelow(el) {
+  if (!el) return Infinity
+  let bottom = window.innerHeight
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const overflow = getComputedStyle(p).overflowY
+    if (overflow === 'auto' || overflow === 'scroll' || overflow === 'hidden') {
+      bottom = Math.min(bottom, p.getBoundingClientRect().bottom)
+      break
+    }
+  }
+  return bottom - el.getBoundingClientRect().bottom
+}
+
+/**
+ * A "⋯" button with a small menu. items: [{ label, icon?, danger?, onSelect }]
+ * small: a compact button (e.g. beside a chat message). The menu opens upwards when there isn't room
+ * below it, e.g. for the last messages of a conversation.
+ */
+export function MoreMenu({ label, items, small = false, className }) {
   const [open, setOpen] = useState(false)
+  const [up, setUp] = useState(false)
   const rootRef = useRef(null)
   const buttonRef = useRef(null)
   const menuId = useId()
   const onBlur = useDismiss(open, setOpen, rootRef, buttonRef)
 
+  function toggle() {
+    if (!open) setUp(roomBelow(buttonRef.current) < 24 + items.length * 40)
+    setOpen((v) => !v)
+  }
+
   return (
-    <div ref={rootRef} className="more-menu" onBlur={onBlur}>
+    <div ref={rootRef} className={cls('more-menu', className)} onBlur={onBlur}>
       <button
         ref={buttonRef}
         type="button"
-        className="btn btn-icon"
-        onClick={() => setOpen((v) => !v)}
+        className={cls('btn btn-icon', small && 'btn-icon-sm')}
+        onClick={toggle}
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         aria-label={label}
         title={label}
       >
-        <Icon name="more" size={18} strokeWidth={3.5} />
+        <Icon name="more" size={small ? 15 : 18} strokeWidth={3.5} />
       </button>
       {open && (
-        <div id={menuId} className="popover-menu">
+        <div id={menuId} className={cls('popover-menu', up && 'up')}>
           {items.map((item) => (
             <button
               key={item.label}

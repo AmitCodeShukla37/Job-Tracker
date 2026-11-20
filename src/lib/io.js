@@ -29,7 +29,7 @@ export function parseBackup(text) {
   } catch {
     throw new Error('That file is not valid JSON.')
   }
-  if (!data || !Array.isArray(data.jobs)) throw new Error('That file is not a Job Tracker backup.')
+  if (!data || !Array.isArray(data.jobs)) throw new Error('That file is not a Referwise backup.')
   const statuses = Array.isArray(data.statuses) ? data.statuses.map(sanitizeStatus).filter(Boolean) : []
   return {
     jobs: data.jobs.map(sanitizeJob).filter(Boolean),

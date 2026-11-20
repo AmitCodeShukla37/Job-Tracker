@@ -4,7 +4,17 @@ import path from 'node:path'
 import express from 'express'
 import { STATUS_LABEL_MAX, oversizedJobProblem, sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
 import { USERNAME_CHANGES_PER_YEAR, nameProblem, normalizeName, normalizeUsername, usernameProblem } from '../src/lib/username.js'
-import { cleanMessage, messageProblem } from '../src/lib/chat.js'
+import {
+  ATTACHMENT_PART,
+  EDIT_WINDOW_MINUTES,
+  EDIT_WINDOW_MS,
+  MESSAGE_MAX,
+  attachmentProblem,
+  cleanFileName,
+  cleanMessage,
+  messageProblem,
+  nameForType,
+} from '../src/lib/chat.js'
 import { createUsernameIndex } from './bloom.js'
 import { pepperFingerprint } from './config.js'
 import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
@@ -30,7 +40,7 @@ export const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self'",
-  "img-src 'self' data:",
+  "img-src 'self' data: blob:", // blob: chat images, put together in the browser from their pieces
   "connect-src 'self'",
   "font-src 'self'",
   "object-src 'none'",
@@ -93,10 +103,25 @@ function sameOriginJsonOnly(req, res, next) {
     if (host !== req.get('host')) throw new HttpError(403, 'Cross-site requests are not allowed.')
   }
   // Anything with content must be JSON (HTML forms can't send that cross-site). A bare request with
-  // no content at all, e.g. DELETE /api/admin/users/5, is fine.
+  // no content at all, e.g. DELETE /api/admin/users/5, is fine. The one exception, the pieces of a chat
+  // attachment, are raw bytes: a type that likewise can't be sent cross-site without the server's consent.
   const hasContent = Number(req.get('content-length') || 0) > 0 || req.get('transfer-encoding') || req.get('content-type')
-  if (hasContent && !req.is('application/json')) throw new HttpError(415, 'Requests must be JSON.')
+  const rawPiece = req.method === 'PUT' && RAW_UPLOAD_PATH.test(req.path) && req.is('application/octet-stream')
+  if (hasContent && !req.is('application/json') && !rawPiece) throw new HttpError(415, 'Requests must be JSON.')
   next()
+}
+const RAW_UPLOAD_PATH = new RegExp('^/chats/[0-9]+/attachments/[0-9]+/parts/[0-9]+$')
+
+/** What a file really is, from its first bytes (not its name), if it is one we accept. */
+function sniffFileType(head) {
+  if (!head || !head.length) return null
+  const text = (from, to) => head.subarray(from, to).toString('latin1')
+  if (head.subarray(0, 1024).includes('%PDF-', 0, 'latin1')) return 'application/pdf'
+  if (head[0] === 0x89 && text(1, 4) === 'PNG') return 'image/png'
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg'
+  if (text(0, 6) === 'GIF87a' || text(0, 6) === 'GIF89a') return 'image/gif'
+  if (text(0, 4) === 'RIFF' && text(8, 12) === 'WEBP') return 'image/webp'
+  return null
 }
 
 /** Validate a { upsert, remove, statuses } change set from the browser. */
@@ -186,6 +211,7 @@ export function createApp({
   hosted = false,
   setupToken = null,
   limits = {},
+  attachmentQuota = 100 * 1024 * 1024, // bytes of files one person may have sent in total
   now = () => Date.now(),
 }) {
   const limit = {
@@ -194,6 +220,8 @@ export function createApp({
     request: { windowMs: 60 * MINUTE, max: 30 }, // follow requests per user
     people: { windowMs: 10 * MINUTE, max: 300 }, // searches and profile views per user
     chat: { windowMs: MINUTE, max: 30 }, // messages sent per user
+    chatEdit: { windowMs: MINUTE, max: 60 }, // message edits and deletions per user
+    attach: { windowMs: 60 * MINUTE, max: 40 }, // files attached per user
     password: { windowMs: 15 * MINUTE, max: 5 }, // wrong current passwords per user
     usernameCheck: { windowMs: 10 * MINUTE, max: 200 }, // username availability checks per address
     ...limits,
@@ -708,12 +736,16 @@ export function createApp({
     return id
   }
 
-  /** A conversation: the newest messages, older ones (?before=id) or newer ones (?after=id). Marks theirs as read. */
+  /**
+   * A conversation: the newest messages, older ones (?before=id), newer ones (?after=id), or everything
+   * new or changed since a version (?since=version: new, edited and deleted messages). Marks theirs as read.
+   */
   chats.get('/:userId', async (req, res) => {
     const other = await chatPartner(req)
-    const after = messageCursor(req.query.after)
-    const before = after == null ? messageCursor(req.query.before) : null
-    const conversation = await repo.readConversation(req.user.id, other.id, { after, before, at: new Date(now()).toISOString() })
+    const since = messageCursor(req.query.since)
+    const after = since == null ? messageCursor(req.query.after) : null
+    const before = since == null && after == null ? messageCursor(req.query.before) : null
+    const conversation = await repo.readConversation(req.user.id, other.id, { since, after, before, at: new Date(now()).toISOString() })
     res.json({
       person: { userId: other.id, username: other.username, name: other.name },
       canMessage: await repo.canMessage(req.user.id, other.id),
@@ -721,18 +753,160 @@ export function createApp({
     })
   })
 
+  /** Send a message: { body } and/or { attachmentId } (a file uploaded below), with an optional caption as body. */
   chats.post('/:userId', async (req, res) => {
     const other = await chatPartner(req)
-    if (typeof req.body?.body !== 'string') throw new HttpError(400, 'Write a message first.')
-    const body = cleanMessage(req.body.body)
-    const problem = messageProblem(body)
-    if (problem) throw new HttpError(400, problem)
+    const attachmentId = req.body?.attachmentId == null ? null : readMessageId(req.body.attachmentId)
+    let body
+    if (attachmentId == null) {
+      if (typeof req.body?.body !== 'string') throw new HttpError(400, 'Write a message first.')
+      body = cleanMessage(req.body.body)
+      const problem = messageProblem(body)
+      if (problem) throw new HttpError(400, problem)
+    } else {
+      body = typeof req.body?.body === 'string' ? cleanMessage(req.body.body) : '' // the caption is optional
+      if ([...body].length > MESSAGE_MAX) throw new HttpError(400, messageProblem(body))
+      await checkUploaded(req.user.id, other.id, attachmentId)
+    }
     await countAttempt(res, `chat:${req.user.id}`, limit.chat, now())
-    const message = await repo.sendMessage(req.user.id, other.id, body, new Date(now()).toISOString())
+    const message = await repo.sendMessage(req.user.id, other.id, body, new Date(now()).toISOString(), attachmentId)
     if (!message) {
       throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
     }
     res.json({ message })
+  })
+
+  // ---------- attachments: PDFs and images up to 5 MB, sent and fetched in 1 MB pieces ----------
+  const STALE_UPLOAD_MS = 24 * 60 * 60 * 1000 // unsent uploads are thrown away after a day
+  const noUpload = () => new HttpError(404, 'That upload is not available any more. Attach the file again.')
+
+  /** Refuses a file that isn't yours to send to this person, isn't complete, or isn't the type it claims. */
+  async function checkUploaded(me, otherId, attachmentId) {
+    const upload = await repo.attachmentStatus(attachmentId)
+    if (!upload || upload.uploaderId !== me || upload.recipientId !== otherId) throw noUpload()
+    if (upload.sentAt) throw new HttpError(409, 'That file was already sent.')
+    if (upload.have !== upload.parts || upload.bytes !== upload.size) throw new HttpError(400, "That file hasn't finished uploading.")
+    if (sniffFileType(upload.head) !== upload.type) {
+      throw new HttpError(400, "That file isn't a real PDF or image (PNG, JPG, GIF or WebP), so it can't be sent.")
+    }
+    return upload
+  }
+
+  /** Start sending a file: { name, type, size } -> { attachmentId, partSize, parts }. Then PUT each piece. */
+  chats.post('/:userId/attachments', async (req, res) => {
+    const other = await chatPartner(req)
+    const type = typeof req.body?.type === 'string' ? req.body.type : ''
+    const size = Number(req.body?.size)
+    const problem = attachmentProblem({ type, size })
+    if (problem) throw new HttpError(400, problem)
+    const name = nameForType(cleanFileName(req.body?.name), type)
+    await countAttempt(res, `attach:${req.user.id}`, limit.attach, now())
+    const t = now()
+    const parts = Math.ceil(size / ATTACHMENT_PART)
+    const outcome = await repo.createAttachment({
+      uploader: req.user.id,
+      recipient: other.id,
+      name,
+      type,
+      size,
+      parts,
+      at: new Date(t).toISOString(),
+      staleBefore: new Date(t - STALE_UPLOAD_MS).toISOString(),
+      quota: attachmentQuota,
+    })
+    if (outcome.result === 'quota') {
+      throw new HttpError(413, `You've sent ${Math.round(attachmentQuota / 1024 / 1024)} MB of files in total. Delete some of the files you sent (for everyone) to send more.`)
+    }
+    if (outcome.result !== 'ok') {
+      throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
+    }
+    res.json({ attachmentId: outcome.id, partSize: ATTACHMENT_PART, parts })
+  })
+
+  /** One piece of a file being uploaded: raw bytes, exactly partSize long (the last one: whatever is left). */
+  chats.put(
+    '/:userId/attachments/:attachmentId/parts/:part',
+    express.raw({ type: 'application/octet-stream', limit: ATTACHMENT_PART + 1024 }),
+    async (req, res) => {
+      const other = await chatPartner(req)
+      const id = readMessageId(req.params.attachmentId)
+      const part = Number(req.params.part)
+      const upload = await repo.attachmentStatus(id)
+      if (!upload || upload.uploaderId !== req.user.id || upload.recipientId !== other.id) throw noUpload()
+      if (upload.sentAt) throw new HttpError(409, 'That file was already sent.')
+      if (!Number.isSafeInteger(part) || part < 0 || part >= upload.parts) throw new HttpError(400, 'Invalid piece.')
+      const expected = part < upload.parts - 1 ? ATTACHMENT_PART : upload.size - ATTACHMENT_PART * (upload.parts - 1)
+      if (!Buffer.isBuffer(req.body) || req.body.length !== expected) throw new HttpError(400, 'That piece of the file has the wrong size.')
+      if (!(await repo.storeAttachmentPart(req.user.id, id, part, req.body))) throw noUpload()
+      res.json({ ok: true })
+    },
+  )
+
+  /** One piece of a file in a conversation you can see: raw bytes (the browser puts the pieces together). */
+  chats.get('/:userId/attachments/:attachmentId/parts/:part', async (req, res) => {
+    const other = await chatPartner(req)
+    const id = readMessageId(req.params.attachmentId)
+    const part = Number(req.params.part)
+    if (!Number.isSafeInteger(part) || part < 0 || part > 100) throw new HttpError(400, 'Invalid piece.')
+    const data = await repo.readAttachmentPart(req.user.id, other.id, id, part)
+    if (!data) throw new HttpError(404, 'That file is not available.')
+    res.set('Content-Type', 'application/octet-stream')
+    res.set('Content-Disposition', 'attachment')
+    res.send(data)
+  })
+
+  const readMessageId = (value) => {
+    const id = Number(value)
+    if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'Invalid message.')
+    return id
+  }
+  const readMessageBody = (value) => {
+    if (typeof value !== 'string') throw new HttpError(400, 'Write a message first.')
+    const body = cleanMessage(value)
+    const problem = messageProblem(body)
+    if (problem) throw new HttpError(400, problem)
+    return body
+  }
+
+  /** Edit your own message, within 10 minutes of sending it (while you can still message them). */
+  chats.patch('/:userId/messages/:messageId', async (req, res) => {
+    const other = await chatPartner(req)
+    const id = readMessageId(req.params.messageId)
+    const body = readMessageBody(req.body?.body)
+    await countAttempt(res, `chat-edit:${req.user.id}`, limit.chatEdit, now())
+    const t = now()
+    const outcome = await repo.editMessage(req.user.id, other.id, id, body, new Date(t).toISOString(), new Date(t - EDIT_WINDOW_MS).toISOString())
+    if (outcome.result === 'ok') return res.json({ message: outcome.message })
+    if (outcome.result === 'missing') throw new HttpError(404, "That message isn't yours to edit, or it no longer exists.")
+    if (outcome.result === 'deleted') throw new HttpError(409, 'That message was deleted.')
+    if (outcome.result === 'late') {
+      throw new HttpError(403, `Messages can only be edited for ${EDIT_WINDOW_MINUTES} minutes after sending.`, { editable: false })
+    }
+    throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
+  })
+
+  /** Delete a message: ?for=everyone (your own; its text is erased for both) or ?for=me (any; hidden only for you). */
+  chats.delete('/:userId/messages/:messageId', async (req, res) => {
+    const other = await chatPartner(req)
+    const id = readMessageId(req.params.messageId)
+    const scope = req.query.for
+    if (scope !== 'everyone' && scope !== 'me') throw new HttpError(400, 'Say who to delete it for.')
+    await countAttempt(res, `chat-edit:${req.user.id}`, limit.chatEdit, now())
+    const at = new Date(now()).toISOString()
+    if (scope === 'me') {
+      if (!(await repo.hideMessage(req.user.id, other.id, id, at))) throw new HttpError(404, 'That message no longer exists.')
+      return res.json({ ok: true })
+    }
+    const outcome = await repo.deleteMessage(req.user.id, other.id, id, at)
+    if (outcome.result === 'missing') throw new HttpError(404, 'That message no longer exists.')
+    if (outcome.result === 'not-yours') throw new HttpError(403, 'You can only delete your own messages for everyone. Delete it for yourself instead.')
+    res.json({ message: outcome.message })
+  })
+
+  /** Clear the conversation on your side only; the other person keeps their copy. */
+  chats.post('/:userId/clear', async (req, res) => {
+    const other = await chatPartner(req)
+    res.json({ ok: true, clearedUpTo: await repo.clearChat(req.user.id, other.id, new Date(now()).toISOString()) })
   })
   api.use('/chats', chats)
 
