@@ -13,7 +13,9 @@ import './Profile.css'
  *
  * <Profile
  *   person={{ name, username, email?, memberSince? }}   // email / memberSince only on your own profile
- *   counts={{ followers, following } | null}           // null while loading
+ *   counts={{ followers, following } | null}           // null while loading (or when loading failed)
+ *   countsFailed={false}                                // true: loading the counts failed (says so, not "loading")
+ *   onRetryCounts={() => {}}                            // offered as "Try again" when countsFailed
  *   jobs={[...]}                                        // yours (full) or theirs (no notes / history)
  *   statuses={[{ id, label, color }]}                   // the owner's statuses, in their order
  *   readOnly={false}                                    // true on someone else's profile
@@ -74,7 +76,17 @@ function None() {
 }
 
 // details={false}: leave out the name/avatar/counts header when the page already shows one (someone's profile page).
-export default function Profile({ person, counts = null, jobs = NONE, statuses = NONE, readOnly = false, onOpenPeople, details = true }) {
+export default function Profile({
+  person,
+  counts = null,
+  countsFailed = false,
+  onRetryCounts,
+  jobs = NONE,
+  statuses = NONE,
+  readOnly = false,
+  onOpenPeople,
+  details = true,
+}) {
   const titleId = useId()
   const jobList = Array.isArray(jobs) ? jobs : NONE
   const statusList = Array.isArray(statuses) ? statuses : NONE
@@ -99,6 +111,8 @@ export default function Profile({ person, counts = null, jobs = NONE, statuses =
           email={readOnly ? '' : str(person?.email)}
           since={readOnly ? '' : monthYear(person?.memberSince)}
           counts={counts}
+          countsFailed={Boolean(countsFailed)}
+          onRetryCounts={typeof onRetryCounts === 'function' ? onRetryCounts : null}
           onOpenPeople={!readOnly && typeof onOpenPeople === 'function' ? onOpenPeople : null}
         />
       )}
@@ -112,7 +126,7 @@ export default function Profile({ person, counts = null, jobs = NONE, statuses =
 
 /* ---------- 1. Details ---------- */
 
-function Details({ titleId, name, username, email, since, counts, onOpenPeople }) {
+function Details({ titleId, name, username, email, since, counts, countsFailed, onRetryCounts, onOpenPeople }) {
   const initial = [...(name || username || '?')][0].toLocaleUpperCase()
   return (
     <header className="card profile-details">
@@ -138,13 +152,26 @@ function Details({ titleId, name, username, email, since, counts, onOpenPeople }
             {since && <span>Member since {since}</span>}
           </p>
         )}
-        <FollowCounts counts={counts} onOpen={onOpenPeople} />
+        <FollowCounts counts={counts} failed={countsFailed} onRetry={onRetryCounts} onOpen={onOpenPeople} />
       </div>
     </header>
   )
 }
 
-function FollowCounts({ counts, onOpen }) {
+function FollowCounts({ counts, failed, onRetry, onOpen }) {
+  // Nothing is loading any more, so no busy skeleton (it would never finish): say so instead.
+  if (!counts && failed) {
+    return (
+      <p className="profile-follow">
+        <span>Couldn't load follower counts.</span>
+        {onRetry && (
+          <button type="button" className="profile-textbtn" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+      </p>
+    )
+  }
   if (!counts) {
     return (
       <p className="profile-follow" aria-busy="true">

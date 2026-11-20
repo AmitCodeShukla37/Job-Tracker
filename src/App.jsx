@@ -9,14 +9,24 @@ import { AuthScreen, ChangePasswordScreen, ChooseUsernameScreen, CreateLogin, Sp
  * is removed from the address bar straight away.
  */
 function takeSetupToken() {
-  const token = new URLSearchParams(window.location.hash.slice(1)).get('setup')
-  if (token) window.history.replaceState(null, '', window.location.pathname + window.location.search)
-  return token || ''
+  // Not URLSearchParams: it turns "+" into a space, and base64 tokens ("npm run pepper") often have a "+".
+  const match = /(?:^#|&)setup=([^&]*)/.exec(window.location.hash)
+  if (!match) return ''
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1] // a "%" that isn't an escape: keep the token as written
+  }
 }
+
+// Taken once per page load, not while rendering: in development React renders App twice, and the
+// second render would find the token already gone from the address bar.
+const setupTokenAtLoad = takeSetupToken()
 
 export default function App() {
   const session = useSession()
-  const [setupToken, setSetupToken] = useState(takeSetupToken)
+  const [setupToken, setSetupToken] = useState(setupTokenAtLoad)
 
   // Once someone is signed in, the setup link has done its job.
   useEffect(() => {
@@ -27,10 +37,11 @@ export default function App() {
     case 'loading':
       return <Splash />
     case 'error':
+      // Not a page reload: the setup token has left the address bar, so a reload would lose it.
       return (
         <Splash>
           <p>{session.message}</p>
-          <button type="button" className="btn" onClick={() => window.location.reload()}>
+          <button type="button" className="btn" onClick={session.retry}>
             Try again
           </button>
         </Splash>

@@ -8,6 +8,7 @@ import { DataPanel } from './DataPanel.jsx'
 import { Icon } from './Icon.jsx'
 import { JobForm } from './JobForm.jsx'
 import { JobList } from './JobList.jsx'
+import { MessagesPage, useUnreadMessages } from './Messages.jsx'
 import { PeoplePage, usePeople } from './People.jsx'
 import { ProfileHeader, plural } from './Person.jsx'
 import { PersonPage } from './PersonPage.jsx'
@@ -16,15 +17,20 @@ import Profile from './Profile.jsx'
 import { QuickCheck } from './QuickCheck.jsx'
 import { StatusManager } from './StatusManager.jsx'
 
-// Where the earlier browser-only version kept its data. The copy is kept after importing
-// (nothing is deleted); the second key just stops the offer from reappearing.
+// Where the earlier browser-only version kept its data. Whoever signs in on this browser is offered
+// it, and on a shared computer it may be someone else's: so it is removed once imported (or once
+// someone says it isn't theirs), and "Not now" only hides it from that account, for a while.
+// The done flag stops the offer too (earlier versions set it and kept the copy).
 const BROWSER_DATA_KEY = 'job-tracker:v1'
 const BROWSER_DATA_DONE_KEY = 'job-tracker:v1:imported'
+const notNowKey = (userId) => `job-tracker:v1:not-now:${userId}` // hidden from that account until this time (ms)
+const NOT_NOW_DAYS = 7
 
-function readBrowserData() {
+function readBrowserData(userId) {
   try {
     const raw = localStorage.getItem(BROWSER_DATA_KEY)
     if (!raw || localStorage.getItem(BROWSER_DATA_DONE_KEY)) return null
+    if (Number(localStorage.getItem(notNowKey(userId))) > Date.now()) return null
     const data = parseBackup(raw)
     return data.jobs.length ? data : null
   } catch {
@@ -32,14 +38,21 @@ function readBrowserData() {
   }
 }
 
-/** A main navigation entry. badge: a count that needs attention (shown, and said, when > 0). */
-function NavItem({ icon, label, current, badge = 0, onClick }) {
+// When the People lists couldn't be loaded at all (a network blip, a server hiccup), they are tried
+// again by themselves, waiting longer each time: the follower counts and the requests badge need them.
+const PEOPLE_RETRY_DELAYS = [5000, 15000, 60000] // ms; then once a minute
+
+/**
+ * A main navigation entry. badge: a count that needs attention (shown when > 0); badgeText says what
+ * it counts, for screen readers (e.g. "2 requests waiting").
+ */
+function NavItem({ icon, label, current, badge = 0, badgeText = '', onClick }) {
   return (
     <button
       type="button"
       className="nav-item"
       aria-current={current ? 'page' : undefined}
-      aria-label={badge > 0 ? `${label}, ${plural(badge, 'request')} waiting` : undefined}
+      aria-label={badge > 0 ? `${label}, ${badgeText}` : undefined}
       onClick={onClick}
     >
       <Icon name={icon} size={18} />
@@ -58,6 +71,7 @@ function NavItem({ icon, label, current, badge = 0, onClick }) {
  *  { name: 'dashboard' }                   your jobs
  *  { name: 'people', tab, query }          followers / following / requests / sent / blocked, and search
  *  { name: 'person', person, back }        someone's profile (back: the page it was opened from)
+ *  { name: 'messages', chatWith }          conversations; chatWith: the open one's user id, or null
  *  { name: 'profile' }                     your profile overview
  *  { name: 'account' }                     name, username, email, password
  *  { name: 'admin' }                       admins only
@@ -67,12 +81,13 @@ export function Dashboard({ session }) {
   const isAdmin = user.role === 'admin'
   const { loading, jobs, statuses, error, clearError, actions } = useJobStore(backend)
   const people = usePeople(api, () => session.refresh().catch(() => {}))
+  const messages = useUnreadMessages(api)
   const [page, setPage] = useState({ name: 'dashboard' })
   const [editing, setEditing] = useState(null) // { jobId } to edit, { prefill } to add
   const [panel, setPanel] = useState(null) // 'statuses' | 'data'
   const [filter, setFilter] = useState('all')
   const [toast, setToast] = useState('')
-  const [browserData, setBrowserData] = useState(readBrowserData)
+  const [browserData, setBrowserData] = useState(() => readBrowserData(user.id))
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState('')
   const mainRef = useRef(null)
@@ -85,12 +100,32 @@ export function Dashboard({ session }) {
   const editingJob = editing?.jobId ? jobs.find((j) => j.id === editing.jobId) : null
   const requests = people.counts.requests || 0
   const followCounts = people.lists ? { followers: people.lists.followers.length, following: people.lists.following.length } : null
+  const peopleFailed = !people.lists && Boolean(people.error) // not loading any more: say so, don't show "loading"
+  const reloadPeople = people.reload
 
   useEffect(() => {
     if (!toast) return undefined
     const t = setTimeout(() => setToast(''), 2500)
     return () => clearTimeout(t)
   }, [toast])
+
+  // Retry while the lists are missing; once they load, peopleFailed turns false and this stops.
+  useEffect(() => {
+    if (!peopleFailed) return undefined
+    let stopped = false
+    let timer
+    const retry = (attempt) => {
+      timer = setTimeout(async () => {
+        await reloadPeople()
+        if (!stopped) retry(attempt + 1)
+      }, PEOPLE_RETRY_DELAYS[Math.min(attempt, PEOPLE_RETRY_DELAYS.length - 1)])
+    }
+    retry(0)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [peopleFailed, reloadPeople])
 
   // A new page: if the control that opened it is gone (focus fell back to the page), continue from
   // the new page's heading. Choosing a page in the navigation keeps focus there.
@@ -109,6 +144,7 @@ export function Dashboard({ session }) {
   const openPerson = (person) =>
     setPage((cur) => ({ name: 'person', person: { userId: person.userId, username: person.username, name: person.name }, back: cur }))
   const updatePage = (changes) => setPage((cur) => ({ ...cur, ...changes }))
+  const openChat = (person) => setPage({ name: 'messages', chatWith: person?.userId ?? null })
 
   const openJob = (job) => setEditing({ jobId: job.id })
   const addJob = (prefill = {}) => setEditing({ prefill })
@@ -132,10 +168,17 @@ export function Dashboard({ session }) {
   }
 
   async function importBrowserData() {
+    const question =
+      `Import ${plural(browserData.jobs.length, 'job')} into your account?\n\n` +
+      'Only do this if this copy is yours: people who follow you will see what you import (never the notes). ' +
+      "Once it's imported, it's removed from this browser."
+    if (!window.confirm(question)) return
     const result = actions.importData(browserData, 'merge')
     setBrowserData(null)
     if (await result.saved) {
       try {
+        // Your account has them now: don't leave a copy (notes and all) in a browser others may use.
+        localStorage.removeItem(BROWSER_DATA_KEY)
         localStorage.setItem(BROWSER_DATA_DONE_KEY, new Date().toISOString())
       } catch {
         // storage blocked: the offer may show again, and importing twice changes nothing
@@ -143,8 +186,33 @@ export function Dashboard({ session }) {
       clearError()
       setToast(`Imported ${result.added} job${result.added === 1 ? '' : 's'}`)
     } else {
-      setBrowserData(readBrowserData()) // offer it again
+      setBrowserData(readBrowserData(user.id)) // offer it again
     }
+  }
+
+  /** Hides the offer from this account for a while; anyone else signing in here still sees it. */
+  function notNowBrowserData() {
+    try {
+      localStorage.setItem(notNowKey(user.id), String(Date.now() + NOT_NOW_DAYS * 24 * 60 * 60 * 1000))
+    } catch {
+      // storage blocked: it's offered again next time
+    }
+    setBrowserData(null)
+  }
+
+  /** "Not mine": deletes the copy, so nobody signing in here is offered someone else's jobs again. */
+  function removeBrowserData() {
+    const question =
+      `Remove this copy of ${plural(browserData.jobs.length, 'job')} from this browser?\n\n` +
+      "Nobody can import it after that, including whoever saved it. This can't be undone."
+    if (!window.confirm(question)) return
+    try {
+      localStorage.removeItem(BROWSER_DATA_KEY)
+    } catch {
+      // storage blocked: then it couldn't have been read either
+    }
+    setBrowserData(null)
+    setToast('Removed from this browser')
   }
 
   /** Signing out can fail (e.g. the server can't be reached): then you are still signed in, and told so. */
@@ -195,7 +263,16 @@ export function Dashboard({ session }) {
             label="People"
             current={page.name === 'people' || page.name === 'person'}
             badge={requests}
+            badgeText={`${plural(requests, 'request')} waiting`}
             onClick={() => openPeople()}
+          />
+          <NavItem
+            icon="chat"
+            label="Messages"
+            current={page.name === 'messages'}
+            badge={messages.unread}
+            badgeText={plural(messages.unread, 'unread message')}
+            onClick={() => openChat(null)}
           />
           <NavItem icon="user" label="Profile" current={page.name === 'profile'} onClick={() => goTo('profile')} />
           {isAdmin && <NavItem icon="shield" label="Admin" current={page.name === 'admin'} onClick={() => goTo('admin')} />}
@@ -224,13 +301,24 @@ export function Dashboard({ session }) {
           <>
             <ProfileHeader person={user}>
               <p className="profile-counts">
-                <button type="button" className="link-btn" onClick={() => openPeople('followers')}>
-                  {followCounts ? plural(followCounts.followers, 'follower') : 'Followers'}
-                </button>
-                <span aria-hidden="true"> · </span>
-                <button type="button" className="link-btn" onClick={() => openPeople('following')}>
-                  {followCounts ? `${followCounts.following} following` : 'Following'}
-                </button>
+                {peopleFailed ? (
+                  <>
+                    <span>Couldn't load follower counts.</span>
+                    <button type="button" className="link-btn" onClick={reloadPeople}>
+                      Try again
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="link-btn" onClick={() => openPeople('followers')}>
+                      {followCounts ? plural(followCounts.followers, 'follower') : 'Followers'}
+                    </button>
+                    <span aria-hidden="true"> · </span>
+                    <button type="button" className="link-btn" onClick={() => openPeople('following')}>
+                      {followCounts ? `${followCounts.following} following` : 'Following'}
+                    </button>
+                  </>
+                )}
                 {requests > 0 && (
                   <button type="button" className="pill-attention" onClick={() => openPeople('requests')}>
                     {plural(requests, 'request')} waiting
@@ -239,20 +327,21 @@ export function Dashboard({ session }) {
               </p>
             </ProfileHeader>
             {browserData && !loading && (
-              <div className="alert banner" role="status">
+              <div className="alert banner banner-wrap" role="status">
                 <span>
-                  <strong>
-                    {browserData.jobs.length} job{browserData.jobs.length === 1 ? '' : 's'}
-                  </strong>{' '}
-                  from the earlier browser-only version {browserData.jobs.length === 1 ? 'is' : 'are'} still saved in this
-                  browser.
+                  <strong>{plural(browserData.jobs.length, 'job')}</strong> from the earlier browser-only version{' '}
+                  {browserData.jobs.length === 1 ? 'is' : 'are'} saved in this browser, possibly by someone else. Import
+                  this copy only if it's yours: people who follow you will see what you import (never the notes).
                 </span>
                 <span className="btn-row">
                   <button type="button" className="btn btn-sm btn-primary" onClick={importBrowserData}>
                     Import into my account
                   </button>
-                  <button type="button" className="btn btn-sm" onClick={() => setBrowserData(null)}>
+                  <button type="button" className="btn btn-sm" onClick={notNowBrowserData}>
                     Not now
+                  </button>
+                  <button type="button" className="btn btn-sm btn-ghost-danger" onClick={removeBrowserData}>
+                    Not mine – remove from this browser
                   </button>
                 </span>
               </div>
@@ -291,6 +380,7 @@ export function Dashboard({ session }) {
             query={page.query}
             onQuery={(query) => updatePage({ query })}
             onOpenPerson={openPerson}
+            onMessage={openChat}
           />
         )}
 
@@ -301,6 +391,17 @@ export function Dashboard({ session }) {
             api={api}
             onBack={() => setPage(page.back || { name: 'dashboard' })}
             onChanged={people.reload}
+            onMessage={openChat}
+          />
+        )}
+
+        {page.name === 'messages' && (
+          <MessagesPage
+            api={api}
+            chatWith={page.chatWith ?? null}
+            onChatWith={(userId) => setPage({ name: 'messages', chatWith: userId })}
+            onOpenPerson={openPerson}
+            onUnread={messages.set}
           />
         )}
 
@@ -313,6 +414,8 @@ export function Dashboard({ session }) {
             <Profile
               person={{ name: user.name, username: user.username, email: user.email, memberSince: user.createdAt }}
               counts={followCounts}
+              countsFailed={peopleFailed}
+              onRetryCounts={reloadPeople}
               jobs={jobs}
               statuses={statuses}
               onOpenPeople={openPeople}
@@ -329,7 +432,7 @@ export function Dashboard({ session }) {
           />
         )}
 
-        {page.name === 'admin' && isAdmin && <AdminPage api={api} me={user} />}
+        {page.name === 'admin' && isAdmin && <AdminPage api={api} me={user} onChanged={reloadPeople} />}
       </main>
 
       {editing && (!editing.jobId || editingJob) && (

@@ -115,6 +115,9 @@
   background: var(--surface-hover);
   color: var(--text);
 }
+.profile-overview .profile-follow .profile-textbtn {
+  font-size: inherit; /* "Try again" after "Couldn't load follower counts." */
+}
 .profile-overview .profile-skeleton {
   display: inline-block;
   width: 1.6em;

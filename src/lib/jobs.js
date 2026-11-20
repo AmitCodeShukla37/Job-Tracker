@@ -11,6 +11,34 @@ const EMPTY_JOB = {
 
 const str = (v) => (v == null ? '' : String(v).trim())
 
+// Longest text each job field may hold (characters). The server refuses longer values before doing
+// anything else with them, so nothing oversized is stored or sent to followers' browsers; the job form
+// stops at the same limits.
+export const FIELD_MAX = {
+  company: 300, role: 300, jobId: 300, location: 300, source: 300, referrer: 300, status: 200, appliedOn: 40,
+  jobLink: 2048, referrerLinkedIn: 2048, notes: 20000,
+}
+export const HISTORY_MAX = 1000 // status changes kept per job
+export const STATUS_LABEL_MAX = 100
+
+const FIELD_NAMES = {
+  company: 'company', role: 'role', jobId: 'job ID', jobLink: 'job link', location: 'location', source: 'source',
+  referrer: '"Referred by" name', referrerLinkedIn: 'LinkedIn link', notes: 'notes', appliedOn: 'date applied',
+  status: 'status', history: 'status history',
+}
+
+/** Why a job as received can't be stored because something in it is too long, or null. */
+export function oversizedJobProblem(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  for (const [field, max] of Object.entries(FIELD_MAX)) {
+    if (String(raw[field] ?? '').length > max) return `A job's ${FIELD_NAMES[field]} is too long (at most ${max.toLocaleString('en')} characters).`
+  }
+  const history = Array.isArray(raw.history) ? raw.history : []
+  const tooLongEntry = (h) => h && typeof h === 'object' && ['status', 'label', 'at'].some((k) => String(h[k] ?? '').length > 200)
+  if (history.length > HISTORY_MAX || history.some(tooLongEntry)) return `A job's ${FIELD_NAMES.history} is too long.`
+  return null
+}
+
 /** Add https:// to links pasted without a scheme ("linkedin.com/jobs/view/1"). */
 export function cleanLink(raw) {
   const s = str(raw)

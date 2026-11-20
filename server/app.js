@@ -2,8 +2,9 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
-import { sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
+import { STATUS_LABEL_MAX, oversizedJobProblem, sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
 import { USERNAME_CHANGES_PER_YEAR, nameProblem, normalizeName, normalizeUsername, usernameProblem } from '../src/lib/username.js'
+import { cleanMessage, messageProblem } from '../src/lib/chat.js'
 import { createUsernameIndex } from './bloom.js'
 import { pepperFingerprint } from './config.js'
 import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
@@ -105,6 +106,11 @@ function parseChanges(body) {
   if (!Array.isArray(upsert) || !Array.isArray(remove)) throw new HttpError(400, 'Invalid request.')
   if (upsert.length + remove.length > MAX_ITEMS_PER_WRITE) throw new HttpError(413, 'Too many changes in one request.')
 
+  // Lengths first: nothing oversized ever reaches the link parsing or the database.
+  for (const raw of upsert) {
+    const problem = oversizedJobProblem(raw)
+    if (problem) throw new HttpError(400, problem)
+  }
   const jobs = upsert.map(sanitizeJob)
   if (jobs.some((job) => !job)) throw new HttpError(400, 'Each job needs a company, role, job ID or link.')
   if (remove.some((id) => typeof id !== 'string' || !id || id.length > 200)) throw new HttpError(400, 'Invalid job ID.')
@@ -113,7 +119,8 @@ function parseChanges(body) {
   if (statuses !== undefined) {
     if (!Array.isArray(statuses) || !statuses.length || statuses.length > MAX_STATUSES) throw new HttpError(400, 'Invalid status list.')
     cleanStatuses = statuses.map(sanitizeStatus)
-    if (cleanStatuses.some((s) => !s) || new Set(cleanStatuses.map((s) => s.id)).size !== cleanStatuses.length) {
+    const oversized = (s) => s.label.length > STATUS_LABEL_MAX || s.id.length > 200 || s.color.length > 40
+    if (cleanStatuses.some((s) => !s || oversized(s)) || new Set(cleanStatuses.map((s) => s.id)).size !== cleanStatuses.length) {
       throw new HttpError(400, 'Invalid status list.')
     }
   }
@@ -186,6 +193,7 @@ export function createApp({
     signup: { windowMs: 60 * MINUTE, max: 5 }, // new accounts per address
     request: { windowMs: 60 * MINUTE, max: 30 }, // follow requests per user
     people: { windowMs: 10 * MINUTE, max: 300 }, // searches and profile views per user
+    chat: { windowMs: MINUTE, max: 30 }, // messages sent per user
     password: { windowMs: 15 * MINUTE, max: 5 }, // wrong current passwords per user
     usernameCheck: { windowMs: 10 * MINUTE, max: 200 }, // username availability checks per address
     ...limits,
@@ -665,6 +673,68 @@ export function createApp({
     })
   })
   api.use('/friends', friends)
+
+  // ---------- messages: between two people while one of them follows the other ----------
+  // Stored by user id, so renames don't matter. A block hides the conversation from both sides
+  // (for the blocked person it doesn't exist, like the profile); after an unfollow the history stays
+  // readable but nobody can send until one of them follows the other again.
+  const chats = express.Router()
+  chats.use(requireUsername)
+
+  /** Everyone you can message, plus anyone you have messages with, newest conversation first. */
+  chats.get('/', async (req, res) => {
+    const list = await repo.listChats(req.user.id)
+    res.json({ chats: list, unread: list.reduce((n, c) => n + c.unread, 0) })
+  })
+
+  /** Just the number of unread messages (for the navigation badge). */
+  chats.get('/unread', async (req, res) => {
+    res.json({ unread: await repo.unreadMessages(req.user.id) })
+  })
+
+  /** The other person in a conversation: 404 if there is none for you (or they blocked you), 403 if you blocked them. */
+  async function chatPartner(req) {
+    const other = await findPerson(req.user, { userId: req.params.userId })
+    if (!other || other.id === req.user.id) throw noProfile()
+    if (await repo.hasBlocked(req.user.id, other.id)) {
+      throw new HttpError(403, `You've blocked @${other.username}. Unblock them to message each other.`, { blocked: true })
+    }
+    return other
+  }
+  const messageCursor = (value) => {
+    if (value === undefined) return null
+    const id = Number(value)
+    if (!Number.isSafeInteger(id) || id < 0) throw new HttpError(400, 'Invalid request.')
+    return id
+  }
+
+  /** A conversation: the newest messages, older ones (?before=id) or newer ones (?after=id). Marks theirs as read. */
+  chats.get('/:userId', async (req, res) => {
+    const other = await chatPartner(req)
+    const after = messageCursor(req.query.after)
+    const before = after == null ? messageCursor(req.query.before) : null
+    const conversation = await repo.readConversation(req.user.id, other.id, { after, before, at: new Date(now()).toISOString() })
+    res.json({
+      person: { userId: other.id, username: other.username, name: other.name },
+      canMessage: await repo.canMessage(req.user.id, other.id),
+      ...conversation,
+    })
+  })
+
+  chats.post('/:userId', async (req, res) => {
+    const other = await chatPartner(req)
+    if (typeof req.body?.body !== 'string') throw new HttpError(400, 'Write a message first.')
+    const body = cleanMessage(req.body.body)
+    const problem = messageProblem(body)
+    if (problem) throw new HttpError(400, problem)
+    await countAttempt(res, `chat:${req.user.id}`, limit.chat, now())
+    const message = await repo.sendMessage(req.user.id, other.id, body, new Date(now()).toISOString())
+    if (!message) {
+      throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
+    }
+    res.json({ message })
+  })
+  api.use('/chats', chats)
 
   // ---------- admin ----------
   const admin = express.Router()

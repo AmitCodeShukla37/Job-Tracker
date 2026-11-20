@@ -43,6 +43,7 @@ const fieldError = (err) =>
 /**
  * Who is signed in, and how this site lets people in.
  *  status: 'loading' | 'signedOut' | 'ready' | 'error'
+ *  message (when error): why the session couldn't be read; retry() tries again
  *  user (when ready): { id, email, name, username, role: 'admin' | 'user', mustChangePassword, createdAt, hosted }
  *  hosted: running online; signupsOpen: anyone can create an account
  *  setupRequired: no admin account exists yet; webSetup: the private setup link can create one
@@ -92,6 +93,8 @@ export function useSession() {
     [toSignedOut],
   )
 
+  // Read the session when the page opens, and again on each retry().
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     let cancelled = false
     apiFetch('/api/session')
@@ -104,7 +107,16 @@ export function useSession() {
     return () => {
       cancelled = true
     }
-  }, [apply])
+  }, [apply, attempt])
+
+  /**
+   * After an error: back to 'loading' and read the session again. The page isn't reloaded, so the
+   * app keeps what it holds in memory (such as the setup link's token).
+   */
+  const retry = useCallback(() => {
+    setState({ status: 'loading' })
+    setAttempt((n) => n + 1)
+  }, [])
 
   /**
    * Read the session again. Picks up changes made elsewhere (every tab shares the cookie): signed out
@@ -270,6 +282,7 @@ export function useSession() {
     changeUsername,
     signOut,
     refresh,
+    retry,
     clearAuthMessages,
   }
 }

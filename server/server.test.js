@@ -552,6 +552,133 @@ test('username change limit: enforced by a database trigger over the last 365 da
   }
 })
 
+// ---------------------------------------------------------------- messages
+
+test('messages: only people connected by an accepted follow (either way) can chat', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  const c = await s.user('carol@example.com')
+
+  const early = await a.post(`/api/chats/${b.id}`, { body: 'hi' })
+  assert.deepEqual([early.status, early.json.canMessage], [403, false], 'not connected')
+  assert.deepEqual((await a.get('/api/chats')).json, { chats: [], unread: 0 })
+  await a.post('/api/friends/request', { userId: b.id })
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'hi' })).status, 403, 'a pending request is not enough')
+
+  // Bob accepts: the follow goes one way, the chat both ways.
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  const sent = await a.post(`/api/chats/${b.id}`, { body: '  Hi Bob!\r\nHow are you?  ' })
+  assert.equal(sent.status, 200)
+  assert.deepEqual([sent.json.message.fromMe, sent.json.message.body], [true, 'Hi Bob!\nHow are you?'])
+  assert.equal((await c.post(`/api/chats/${a.id}`, { body: 'me too' })).status, 403, 'carol is not connected')
+
+  // Bob's inbox: alice, one unread, with a preview.
+  assert.deepEqual((await b.get('/api/chats/unread')).json, { unread: 1 })
+  const inbox = (await b.get('/api/chats')).json
+  assert.equal(inbox.unread, 1)
+  assert.deepEqual(
+    inbox.chats.map((x) => [x.userId, x.username, x.name, x.canMessage, x.unread, x.last.body, x.last.fromMe]),
+    [[a.id, 'alice', 'Alice', true, 1, 'Hi Bob!\nHow are you?', false]],
+  )
+  assert.equal(JSON.stringify(inbox).includes('@example.com'), false, 'no emails')
+
+  // Opening the conversation marks it read.
+  const open = (await b.get(`/api/chats/${a.id}`)).json
+  assert.deepEqual(open.person, { userId: a.id, username: 'alice', name: 'Alice' })
+  assert.deepEqual([open.canMessage, open.hasMore, open.messages.map((m) => [m.fromMe, m.body])], [true, false, [[false, 'Hi Bob!\nHow are you?']]])
+  assert.deepEqual((await b.get('/api/chats/unread')).json, { unread: 0 })
+  assert.equal((await a.get(`/api/chats/${b.id}`)).json.seenUpTo, sent.json.message.id, 'alice can see bob read it')
+
+  // Polling for newer messages.
+  const lastId = open.messages.at(-1).id
+  assert.deepEqual((await b.get(`/api/chats/${a.id}?after=${lastId}`)).json.messages, [])
+  await a.post(`/api/chats/${b.id}`, { body: 'Coffee?' })
+  assert.deepEqual((await b.get(`/api/chats/${a.id}?after=${lastId}`)).json.messages.map((m) => m.body), ['Coffee?'])
+  assert.equal((await b.post(`/api/chats/${a.id}`, { body: 'Sure' })).status, 200)
+  assert.deepEqual((await a.get('/api/chats')).json.chats[0].last, { body: 'Sure', at: (await a.get(`/api/chats/${b.id}`)).json.messages.at(-1).at, fromMe: false })
+
+  // Bad input.
+  for (const body of [{}, { body: '' }, { body: '   ' }, { body: 42 }, { body: 'x'.repeat(2001) }]) {
+    assert.equal((await a.post(`/api/chats/${b.id}`, body)).status, 400, JSON.stringify(body).slice(0, 40))
+  }
+  assert.equal((await a.get('/api/chats/abc')).status, 404)
+  assert.equal((await a.get(`/api/chats/${a.id}`)).status, 404, 'not with yourself')
+  assert.equal((await a.get(`/api/chats/${b.id}?after=-1`)).status, 400)
+})
+
+test('messages: unfollowing keeps the history read-only; blocking hides it; deleting an account removes it', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const admin = await s.user('owner@example.com', { role: 'admin' })
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  await a.post(`/api/chats/${b.id}`, { body: 'hello' })
+  await b.post(`/api/chats/${a.id}`, { body: 'hey' })
+
+  // Unfollow: nobody follows anybody now, so no new messages, but the history stays.
+  await a.post('/api/friends/unfollow', { userId: b.id })
+  const after = (await a.get(`/api/chats/${b.id}`)).json
+  assert.deepEqual([after.canMessage, after.messages.map((m) => m.body)], [false, ['hello', 'hey']])
+  assert.equal((await b.post(`/api/chats/${a.id}`, { body: 'still there?' })).status, 403)
+  assert.deepEqual((await a.get('/api/chats')).json.chats.map((x) => [x.username, x.canMessage]), [['bob', false]])
+  // Following again (the other way round) reopens it.
+  await b.post('/api/friends/request', { userId: a.id })
+  await a.post('/api/friends/respond', { userId: b.id, accept: true })
+  assert.equal((await b.post(`/api/chats/${a.id}`, { body: 'back!' })).status, 200)
+
+  // Block: hidden from both sides; for the blocked person it doesn't exist.
+  await b.post('/api/friends/block', { userId: a.id })
+  assert.equal((await a.get(`/api/chats/${b.id}`)).status, 404)
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'hi' })).status, 404)
+  assert.deepEqual((await a.get('/api/chats')).json, { chats: [], unread: 0 }, "bob's unread message no longer counts")
+  assert.deepEqual((await a.get('/api/chats/unread')).json, { unread: 0 })
+  const blocker = await b.get(`/api/chats/${a.id}`)
+  assert.deepEqual([blocker.status, blocker.json.blocked], [403, true])
+  assert.deepEqual((await b.get('/api/chats')).json.chats, [])
+  await b.post('/api/friends/unblock', { userId: a.id })
+  assert.deepEqual((await a.get(`/api/chats/${b.id}`)).json.messages.map((m) => m.body), ['hello', 'hey', 'back!'], 'unblock shows the history again')
+
+  // Deleting an account deletes its messages.
+  assert.equal((await admin.del(`/api/admin/users/${b.id}`)).status, 204)
+  assert.deepEqual((await a.get('/api/chats')).json, { chats: [], unread: 0 })
+})
+
+test('messages: older ones load page by page; sending is rate-limited; a username comes first', async (t) => {
+  const s = await startServer({ limits: { chat: { windowMs: 60_000, max: 1000 } } })
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  for (let i = 1; i <= 120; i++) assert.equal((await a.post(`/api/chats/${b.id}`, { body: `m${i}` })).status, 200)
+  const first = (await b.get(`/api/chats/${a.id}`)).json
+  assert.deepEqual([first.messages.length, first.messages[0].body, first.messages.at(-1).body, first.hasMore], [50, 'm71', 'm120', true])
+  const older = (await b.get(`/api/chats/${a.id}?before=${first.messages[0].id}`)).json
+  assert.deepEqual([older.messages.length, older.messages[0].body, older.messages.at(-1).body, older.hasMore], [50, 'm21', 'm70', true])
+  const oldest = (await b.get(`/api/chats/${a.id}?before=${older.messages[0].id}`)).json
+  assert.deepEqual([oldest.messages.length, oldest.messages[0].body, oldest.hasMore], [20, 'm1', false])
+
+  const limited = await startServer({ repo: s.repo, limits: { chat: { windowMs: 60_000, max: 3 } } })
+  t.after(limited.close)
+  const bob = limited.browser()
+  await bob.login('bob@example.com')
+  const results = []
+  for (let i = 0; i < 4; i++) results.push((await bob.post(`/api/chats/${a.id}`, { body: `r${i}` })).status)
+  assert.deepEqual(results, [200, 200, 200, 429])
+
+  // Accounts without a username can't use messages yet.
+  const admin = await s.user('owner@example.com', { role: 'admin' })
+  const added = await admin.post('/api/admin/users', { email: 'nouser@example.com', password: 'a fine password 2026' })
+  assert.equal(added.status, 200)
+  const nouser = s.browser()
+  await nouser.login('nouser@example.com', 'a fine password 2026')
+  assert.deepEqual([(await nouser.get('/api/chats')).status, (await nouser.get('/api/chats')).json.needsUsername], [403, true])
+})
+
 // ---------------------------------------------------------------- admin
 
 test('admin: only the admin can manage users; add, reset, delete and sign-up switch work', async (t) => {
@@ -704,6 +831,15 @@ test('writes are validated', async (t) => {
   const longId = await a.post('/api/write', { upsert: [job('x'.repeat(500))] })
   assert.ok(longId.json.jobs.every((j) => j.id.length <= 200))
   assert.equal((await a.post('/api/write', { upsert: [{ ...job('j2'), injected: 'x' }] })).json.jobs.find((j) => j.id === 'j2').injected, undefined)
+  // Oversized text is refused before anything parses it, and the server stays responsive.
+  const started = Date.now()
+  const crafted = await a.post('/api/write', { upsert: [job('j3', { referrerLinkedIn: 'a' + '/'.repeat(1_000_000) + 'b' })] })
+  assert.deepEqual([crafted.status, /LinkedIn link is too long/.test(crafted.json.error)], [400, true])
+  assert.equal((await a.post('/api/write', { upsert: [job('j4', { referrer: 'a.'.repeat(200) })] })).status, 400)
+  assert.equal((await a.post('/api/write', { upsert: [job('j5', { notes: 'x'.repeat(20_001) })] })).status, 400)
+  assert.equal((await a.post('/api/write', { statuses: [{ id: 's', label: 'x'.repeat(101), color: 'blue' }] })).status, 400)
+  assert.ok(Date.now() - started < 3000, 'answered quickly')
+  assert.equal((await a.get('/api/data')).status, 200)
 })
 
 // ---------------------------------------------------------------- database

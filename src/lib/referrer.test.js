@@ -128,3 +128,21 @@ test('CSV export has referrer name and LinkedIn columns', () => {
   assert.equal(cells[cols.indexOf('Referred by')], 'Priya Sharma')
   assert.equal(cells[cols.indexOf('Referrer LinkedIn')], PRIYA)
 })
+
+test('crafted text is handled in linear time (no regex can be made to stall the server or a browser)', () => {
+  const fast = (label, fn) => {
+    const start = performance.now()
+    fn()
+    const ms = performance.now() - start
+    assert.ok(ms < 200, `${label} took ${ms.toFixed(0)} ms`)
+  }
+  const slashes = '/'.repeat(100_000)
+  fast('a long run of slashes inside a link', () => normalizeLinkedInUrl(`a${slashes}b`))
+  fast('a long run of slashes inside an lnkd.in link', () => normalizeLinkedInUrl(`lnkd.in/${slashes}b`))
+  fast('a long name made of dotted words', () => getReferrer({ referrer: 'a.'.repeat(200_000) }))
+  fast('a long name with a LinkedIn link at the end', () => getReferrer({ referrer: `${'a.'.repeat(20_000)} linkedin.com/x` }))
+  fast('a long run of punctuation around the name', () => getReferrer({ referrer: `${' -'.repeat(50_000)}x linkedin.com/in/x` }))
+  // Ordinary entries still work as before.
+  assert.deepEqual(getReferrer({ referrer: 'Priya Sharma - linkedin.com/in/priya-sharma-1a2b3c.' }).url, PRIYA)
+  assert.equal(url('linkedin.com/in/priya-sharma-1a2b3c///'), PRIYA)
+})

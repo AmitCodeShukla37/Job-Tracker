@@ -61,16 +61,29 @@ export function usePeople(api, onNeedsUsername) {
   return { lists, error, reload, counts }
 }
 
-/** "Following" / "Requested" / "Blocked": how you relate to someone in search results. */
-function relation(p) {
+/**
+ * "Following" / "Requested" / "Blocked": how you relate to someone in search results. Once your lists
+ * have loaded (known), they decide: they are complete and reloaded after every action on the page,
+ * while a search reply goes stale as soon as you act on someone.
+ */
+function relation(p, known) {
+  if (known) {
+    if (known.blockedIds.has(p.userId)) return 'Blocked'
+    if (known.followingIds.has(p.userId)) return 'Following'
+    if (known.requestedIds.has(p.userId)) return 'Requested'
+    return ''
+  }
   if (p.blocked) return 'Blocked'
   if (p.following === 'yes') return 'Following'
   if (p.following === 'requested') return 'Requested'
   return ''
 }
 
-/** Find people by name or @username; picking one opens their profile. query / onQuery: kept by the caller. */
-function PeopleSearch({ api, query, onQuery, onOpenPerson }) {
+/**
+ * Find people by name or @username; picking one opens their profile. query / onQuery: kept by the caller.
+ * known: { followingIds, requestedIds, blockedIds } from your lists (null until they load), for the tags.
+ */
+function PeopleSearch({ api, query, onQuery, onOpenPerson, known }) {
   const [found, setFound] = useState(null) // { q, people, error } for the latest finished search
   const ids = { input: useId(), status: useId() }
   const apiRef = useRef(api)
@@ -137,7 +150,7 @@ function PeopleSearch({ api, query, onQuery, onOpenPerson }) {
                   <span className="person-name">{displayName(p)}</span>
                   {p.name && <span className="muted">{at(p.username)}</span>}
                 </span>
-                {relation(p) && <span className="tag">{relation(p)}</span>}
+                {relation(p, known) && <span className="tag">{relation(p, known)}</span>}
               </button>
             </li>
           ))}
@@ -189,7 +202,7 @@ const FOLLOW_RESULT = {
  *  people: from usePeople; tab / onTab: the open tab; query / onQuery: the search text;
  *  onOpenPerson(person): open their profile.
  */
-export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpenPerson }) {
+export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpenPerson, onMessage }) {
   const { lists, error: loadError, reload, counts } = people
   const [busy, setBusy] = useState('') // which row action is running
   const [result, setResult] = useState(null) // outcome of the last row action
@@ -197,6 +210,9 @@ export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpen
   const headingId = useId()
   const followingIds = useMemo(() => new Set(asList(lists?.following).map((p) => p.userId)), [lists])
   const requestedIds = useMemo(() => new Set(asList(lists?.requested).map((p) => p.userId)), [lists])
+  const blockedIds = useMemo(() => new Set(asList(lists?.blocked).map((p) => p.userId)), [lists])
+  // The search results' tags follow the lists, so acting on someone below updates their tag too.
+  const known = lists ? { followingIds, requestedIds, blockedIds } : null
 
   useEffect(() => {
     reload() // fresh lists each time the page opens
@@ -265,6 +281,11 @@ export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpen
                 {label(`follow:${p.userId}`, 'Follow back', 'Sending…')}
               </button>
             )}
+            {onMessage && (
+              <button type="button" className="btn btn-sm" onClick={() => onMessage(p)} disabled={locked} aria-label={`Message ${who}`}>
+                Message
+              </button>
+            )}
             <button type="button" className="btn btn-sm btn-ghost-danger" onClick={() => remove(p)} disabled={locked} aria-label={`Remove ${who} from your followers`}>
               {label(`remove:${p.userId}`, 'Remove', 'Removing…')}
             </button>
@@ -278,6 +299,11 @@ export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpen
             <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenPerson(p)} disabled={locked} aria-label={`View ${who}'s page`}>
               View page
             </button>
+            {onMessage && (
+              <button type="button" className="btn btn-sm" onClick={() => onMessage(p)} disabled={locked} aria-label={`Message ${who}`}>
+                Message
+              </button>
+            )}
             <button type="button" className="btn btn-sm btn-ghost-danger" onClick={() => unfollow(p)} disabled={locked} aria-label={`Unfollow ${who}`}>
               {label(`unfollow:${p.userId}`, 'Unfollow', 'Unfollowing…')}
             </button>
@@ -343,7 +369,7 @@ export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpen
         change anything on a page they follow.
       </p>
 
-      <PeopleSearch api={api} query={query} onQuery={onQuery} onOpenPerson={onOpenPerson} />
+      <PeopleSearch api={api} query={query} onQuery={onQuery} onOpenPerson={onOpenPerson} known={known} />
 
       <Tabs tabs={tabs} current={tab} onChange={onTab} label="People">
         <LiveMessage message={result} ref={resultRef} />

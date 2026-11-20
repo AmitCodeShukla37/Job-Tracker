@@ -1170,6 +1170,13 @@ button.chip:hover {
   justify-content: space-between;
   gap: 12px;
 }
+/* Longer text and several buttons: the buttons move under the text when they don't fit beside it. */
+.banner-wrap {
+  flex-wrap: wrap;
+}
+.banner-wrap > :first-child {
+  flex: 1 1 320px;
+}
 .toast-region {
   position: fixed;
   left: 50%;

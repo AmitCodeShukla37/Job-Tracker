@@ -3,9 +3,30 @@
 // A bare LinkedIn handle, i.e. what follows linkedin.com/in/ (e.g. "priya-sharma-1a2b3c").
 const HANDLE = /^[\p{L}\p{N}_%-]{2,100}$/u
 const LINKEDIN_HOST = /(^|\.)linkedin\.com$/i
+const SLASH = /\//
+
+/** The longest link that is read as one. Real links are far shorter, and the server stores nothing longer. */
+export const LINK_MAX = 2048
 
 const invalid = (input) => ({ url: input, valid: false, isLinkedIn: false, isProfile: false })
 const profile = (slug) => ({ url: `https://www.linkedin.com/in/${slug}`, valid: true, isLinkedIn: true, isProfile: true })
+
+// Runs of characters are trimmed one character at a time: a regex such as /\/+$/ takes quadratic time on
+// a long run of them that is followed by something else, and a job's text comes from anyone you follow.
+
+/** text without the characters matching `char` (a one-character regex) at its end. */
+function trimEnd(text, char) {
+  let end = text.length
+  while (end > 0 && char.test(text[end - 1])) end--
+  return text.slice(0, end)
+}
+
+/** text without the characters matching `char` at either end. */
+function trimEdges(text, char) {
+  let start = 0
+  while (start < text.length && char.test(text[start])) start++
+  return trimEnd(text.slice(start), char)
+}
 
 /**
  * Normalise what was typed into a "LinkedIn profile" box.
@@ -17,9 +38,9 @@ const profile = (slug) => ({ url: `https://www.linkedin.com/in/${slug}`, valid: 
 export function normalizeLinkedInUrl(raw) {
   const input = String(raw ?? '').trim()
   if (!input) return { url: '', valid: true, isLinkedIn: false, isProfile: false }
-  if (/\s/.test(input)) return invalid(input)
+  if (input.length > LINK_MAX || /\s/.test(input)) return invalid(input)
 
-  const handle = input.replace(/^@/, '').replace(/^\/?in\//i, '').replace(/\/+$/, '')
+  const handle = trimEnd(input.replace(/^@/, '').replace(/^\/?in\//i, ''), SLASH)
   if (HANDLE.test(handle)) return profile(handle.includes('%') ? handle : encodeURIComponent(handle))
 
   let s = input
@@ -45,7 +66,7 @@ export function normalizeLinkedInUrl(raw) {
     return { url: `https://www.linkedin.com${path}`, valid: true, isLinkedIn: true, isProfile: segs[0]?.toLowerCase() === 'pub' }
   }
   if (host === 'lnkd.in') {
-    return { url: `https://lnkd.in${u.pathname.replace(/\/+$/, '')}`, valid: true, isLinkedIn: true, isProfile: true }
+    return { url: `https://lnkd.in${trimEnd(u.pathname, SLASH)}`, valid: true, isLinkedIn: true, isProfile: true }
   }
   return { url: u.href, valid: true, isLinkedIn: false, isProfile: false }
 }
@@ -77,9 +98,13 @@ function describe(name, link) {
   return { name, url: n.valid ? n.url : link, isLinkedIn: n.isLinkedIn, isProfile: n.isProfile }
 }
 
-// A LinkedIn link inside free text (older entries kept name and link in one field).
-const LINKEDIN_IN_TEXT = /(?:https?:\/\/)?(?:[\w-]+\.)*linkedin\.com\/[^\s,;|()<>"']+/i
-const EDGE_PUNCTUATION = /^[\s,;:|()<>\-–—]+|[\s,;:|()<>\-–—]+$/gu
+// A LinkedIn link inside free text (older entries kept name and link in one field). The host's parts
+// are bounded (DNS labels are at most 63 characters) so text that holds no link is rejected quickly.
+const LINKEDIN_IN_TEXT = /(?:https?:\/\/)?(?:[\w-]{1,63}\.){0,10}linkedin\.com\/[^\s,;|()<>"']+/i
+// Those older entries are short. Longer text is shown as it is, never searched, so it can't stall the page.
+const SPLIT_MAX = 1000
+const EDGE_PUNCTUATION = /[\s,;:|()<>\-–—]/u
+const END_PUNCTUATION = /[.!?]/
 
 /** The referrer of a job as { name, url, isLinkedIn, isProfile }; name and url may be empty. */
 export function getReferrer(job) {
@@ -87,10 +112,10 @@ export function getReferrer(job) {
   const link = String(job?.referrerLinkedIn ?? '').trim()
   if (link || !name) return describe(name, link)
 
-  const m = name.match(LINKEDIN_IN_TEXT)
+  const m = name.length <= SPLIT_MAX && name.match(LINKEDIN_IN_TEXT)
   if (!m) return describe(name, '')
-  const found = m[0].replace(/[.!?]+$/, '')
-  const rest = `${name.slice(0, m.index)} ${name.slice(m.index + m[0].length)}`.replace(EDGE_PUNCTUATION, '').replace(/\s{2,}/g, ' ')
+  const found = trimEnd(m[0], END_PUNCTUATION)
+  const rest = trimEdges(`${name.slice(0, m.index)} ${name.slice(m.index + m[0].length)}`, EDGE_PUNCTUATION).replace(/\s{2,}/g, ' ')
   return describe(rest, found)
 }
 

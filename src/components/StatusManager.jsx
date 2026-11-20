@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { colorVar, newId, nextColor } from '../lib/constants.js'
+import { STATUS_LABEL_MAX } from '../lib/jobs.js'
 import { Icon } from './Icon.jsx'
 import { Modal } from './Modal.jsx'
 import { ColorPicker } from './Status.jsx'
@@ -30,6 +31,7 @@ function StatusRow({ status, index, total, count, pickerOpen, onTogglePicker, on
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+        maxLength={STATUS_LABEL_MAX}
         aria-label={`Name of status ${status.label}`}
       />
       <span className="count muted">
@@ -190,6 +192,7 @@ export function StatusManager({ statuses, counts, onSave, onDelete, onClose }) {
             value={newLabel}
             onChange={(e) => setNewLabel(e.target.value)}
             placeholder="e.g. Interview scheduled, Offer, Ghosted"
+            maxLength={STATUS_LABEL_MAX}
             aria-label="New status name"
           />
           <button type="submit" className="btn btn-primary" disabled={!newLabel.trim()}>

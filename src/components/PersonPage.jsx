@@ -39,13 +39,27 @@ const VIEW_TABS = [
 ]
 
 /**
+ * What each successful action proves about how you stand with them, shown at once rather than left
+ * to the reload after it: that reload can fail (e.g. 429), and their applications must not stay on
+ * screen after you unfollow or block them. The reload then brings the exact counts.
+ */
+const PROVEN = {
+  unfollow: { following: 'no', canView: false },
+  cancel: { following: 'no', canView: false },
+  block: { blocked: true, following: 'no', followsYou: false, requestedYou: false, canView: false },
+  accept: { requestedYou: false, followsYou: true },
+  decline: { requestedYou: false },
+  unblock: { blocked: false },
+}
+
+/**
  * Someone's profile, by userId: their username can change while it is open, so the latest one from
  * the server is shown. The header is always there; their applications only once they let you follow
  * them. A profile that doesn't exist for you (or whose owner blocked you) just "doesn't exist".
  *  person: what was known when it was opened ({ userId, username?, name? })
  *  onChanged: following or blocking changed (reload the People lists)
  */
-export function PersonPage({ person, api, onBack, onChanged }) {
+export function PersonPage({ person, api, onBack, onChanged, onMessage }) {
   const { userId } = person
   const [profile, setProfile] = useState(null)
   const [missing, setMissing] = useState(false)
@@ -137,6 +151,9 @@ export function PersonPage({ person, api, onBack, onChanged }) {
     try {
       const res = await api(path, { method: 'POST', body })
       outcome = { kind: 'success', text: typeof success === 'function' ? success(res) : success }
+      const proven = PROVEN[key]
+      if (proven) setProfile((cur) => cur && { ...cur, ...proven })
+      if (proven?.canView === false) setShared(null) // their applications go with your access
     } catch (err) {
       outcome = { kind: 'error', text: err.message } // e.g. 409 "You've blocked @x. Unblock them first."
     }
@@ -195,7 +212,11 @@ export function PersonPage({ person, api, onBack, onChanged }) {
       primary = { key: 'follow', text: profile.followsYou ? 'Follow back' : 'Follow', className: 'btn btn-primary', onClick: follow }
     }
   }
+  // You can message each other while one of you follows the other (an accepted follow).
+  const canMessage = Boolean(profile && !profile.isYou && !profile.blocked && (profile.following === 'yes' || profile.followsYou))
   const locked = Boolean(busy)
+  // A reload that failed once the page was shown: say so, or the old state looks current.
+  const refreshError = profile && (loadError || (shared && sharedError))
 
   return (
     <div className="stack">
@@ -217,6 +238,11 @@ export function PersonPage({ person, api, onBack, onChanged }) {
             {primary && (
               <button type="button" className={primary.className} onClick={primary.onClick} disabled={locked} aria-label={primary.label}>
                 {busy === primary.key ? 'Saving…' : primary.text}
+              </button>
+            )}
+            {canMessage && onMessage && (
+              <button type="button" className="btn" onClick={() => onMessage(profile)} disabled={locked} aria-label={`Message ${who}`}>
+                <Icon name="chat" /> Message
               </button>
             )}
             {profile && !profile.isYou && (
@@ -253,6 +279,14 @@ export function PersonPage({ person, api, onBack, onChanged }) {
       </ProfileHeader>
 
       <LiveMessage message={message} ref={messageRef} />
+      {refreshError && (
+        <div className="alert alert-error banner" role="alert">
+          <span>Couldn't refresh this page: {refreshError}</span>
+          <button type="button" className="btn btn-sm" onClick={load}>
+            Try again
+          </button>
+        </div>
+      )}
 
       {!profile ? (
         loadError ? (

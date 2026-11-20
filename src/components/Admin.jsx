@@ -73,7 +73,11 @@ function OneTimePassword({ secret, onDone }) {
   )
 }
 
-/** Email and an optional password. They choose their own name and username when they first sign in. */
+/**
+ * Email and an optional password. They choose their own name and username when they first sign in.
+ * The password box is a "new-password" one: browsers ignore autocomplete="off" next to an email box
+ * and would fill in your own saved password, which would then quietly become theirs.
+ */
 function AddUserForm({ api, onAdded }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -97,7 +101,11 @@ function AddUserForm({ api, onAdded }) {
       if (res?.temporaryPassword) {
         onAdded({ userId: added.id, who: describe(added), password: res.temporaryPassword, reset: false, returnTo })
       } else {
-        setMessage({ kind: 'success', text: `Added ${describe(added)}. They'll choose their name and username when they first sign in.` })
+        // Say that the typed password was used: one the browser filled in would otherwise go unnoticed.
+        const text = body.password
+          ? `Added ${describe(added)} with the password you entered. They'll be asked to change it, and to choose their name and username, when they first sign in.`
+          : `Added ${describe(added)}. They'll choose their name and username when they first sign in.`
+        setMessage({ kind: 'success', text })
         onAdded(null)
       }
     } catch (err) {
@@ -134,7 +142,7 @@ function AddUserForm({ api, onAdded }) {
             id={ids.password}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            autoComplete="off"
+            autoComplete="new-password"
             required={false}
             aria-describedby={ids.hint}
           />
@@ -214,15 +222,18 @@ function UserRow({ user: u, isMe, busy, onReset, onDelete }) {
   )
 }
 
-/** For the admin only: who can sign up, adding people, and resetting or deleting accounts. */
-export function AdminPage({ api, me }) {
+/**
+ * For the admin only: who can sign up, adding people, and resetting or deleting accounts.
+ * onChanged: called after deleting someone (your own followers, following and requests may have changed).
+ */
+export function AdminPage({ api, me, onChanged }) {
   const [data, setData] = useState(null) // { users, signupsOpen }
   const [loadError, setLoadError] = useState('')
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsError, setSettingsError] = useState('')
   const [busy, setBusy] = useState('') // which row action is running
   const [tableMessage, setTableMessage] = useState(null)
-  const [secret, setSecret] = useState(null) // { userId, who, password, reset, returnTo }
+  const [secrets, setSecrets] = useState([]) // one-time passwords on screen: [{ userId, who, password, reset, returnTo }]
   const tableMessageRef = useRef(null)
   const latest = useRef(0)
   const settingsVersion = useRef(0)
@@ -271,8 +282,12 @@ export function AdminPage({ api, me }) {
     }
   }
 
+  // A one-time password can't be shown again, so it stays until its own Done: a newer one (for
+  // someone else) goes next to it instead of replacing it.
+  const showSecret = (secret) => setSecrets((list) => [...list.filter((s) => s.userId !== secret.userId), secret])
+
   function added(newSecret) {
-    setSecret(newSecret)
+    if (newSecret) showSecret(newSecret)
     load()
   }
 
@@ -286,7 +301,7 @@ export function AdminPage({ api, me }) {
     setTableMessage(null)
     try {
       const res = await api(`/api/admin/users/${encodeURIComponent(u.id)}/reset-password`, { method: 'POST', body: {} })
-      if (res?.temporaryPassword) setSecret({ userId: u.id, who: describe(u), password: res.temporaryPassword, reset: true, returnTo })
+      if (res?.temporaryPassword) showSecret({ userId: u.id, who: describe(u), password: res.temporaryPassword, reset: true, returnTo })
       else setTableMessage({ kind: 'success', text: `The password for ${describe(u)} was reset.` })
     } catch (err) {
       setTableMessage({ kind: 'error', text: err.message })
@@ -304,19 +319,19 @@ export function AdminPage({ api, me }) {
     try {
       await api(`/api/admin/users/${encodeURIComponent(u.id)}`, { method: 'DELETE' })
       outcome = { kind: 'success', text: `Deleted ${describe(u)} and their applications.` }
-      setSecret((s) => (s?.userId === u.id ? null : s))
+      setSecrets((list) => list.filter((s) => s.userId !== u.id))
     } catch (err) {
       outcome = { kind: 'error', text: err.message }
     }
     await load()
+    onChanged?.() // whatever happened (a 404 means someone else deleted them): they may have followed you
     setBusy('')
     setTableMessage(outcome)
   }
 
-  function closeSecret() {
-    const returnTo = secret?.returnTo
-    setSecret(null)
-    if (returnTo && document.contains(returnTo)) returnTo.focus()
+  function closeSecret(secret) {
+    setSecrets((list) => list.filter((s) => s !== secret))
+    if (secret.returnTo && document.contains(secret.returnTo)) secret.returnTo.focus()
   }
 
   const signupsOpen = Boolean(data?.signupsOpen)
@@ -361,7 +376,9 @@ export function AdminPage({ api, me }) {
 
       <AddUserForm api={api} onAdded={added} />
 
-      {secret && <OneTimePassword secret={secret} onDone={closeSecret} />}
+      {secrets.map((s) => (
+        <OneTimePassword key={s.userId} secret={s} onDone={() => closeSecret(s)} />
+      ))}
 
       <section className="data-section" aria-labelledby={ids.people}>
         <h3 id={ids.people}>

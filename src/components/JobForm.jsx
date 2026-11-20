@@ -1,6 +1,6 @@
 import { Children, cloneElement, isValidElement, useId, useMemo, useRef, useState } from 'react'
 import { SOURCE_SUGGESTIONS, colorVar } from '../lib/constants.js'
-import { JOB_FIELDS, emptyForm, formFromJob } from '../lib/jobs.js'
+import { FIELD_MAX, JOB_FIELDS, emptyForm, formFromJob } from '../lib/jobs.js'
 import { findMatches, isStrongMatch, MATCH_REASONS } from '../lib/match.js'
 import { getReferrer, normalizeLinkedInUrl, personKey } from '../lib/referrer.js'
 import { cls, formatDateTime, safeHref } from '../lib/format.js'
@@ -188,16 +188,16 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
     >
       <form id="job-form" className="form-grid" onSubmit={submit}>
         <Field label="Company" required>
-          <input className="input" value={form.company} onChange={set('company')} required autoFocus autoComplete="off" />
+          <input className="input" value={form.company} onChange={set('company')} maxLength={FIELD_MAX.company} required autoFocus autoComplete="off" />
         </Field>
         <Field label="Role" required>
-          <input className="input" value={form.role} onChange={set('role')} required autoComplete="off" />
+          <input className="input" value={form.role} onChange={set('role')} maxLength={FIELD_MAX.role} required autoComplete="off" />
         </Field>
         <Field label="Job ID">
-          <input className="input mono" value={form.jobId} onChange={set('jobId')} placeholder="e.g. R-12345" autoComplete="off" spellCheck={false} />
+          <input className="input mono" value={form.jobId} onChange={set('jobId')} maxLength={FIELD_MAX.jobId} placeholder="e.g. R-12345" autoComplete="off" spellCheck={false} />
         </Field>
         <Field label="Job link">
-          <input className="input" inputMode="url" value={form.jobLink} onChange={set('jobLink')} placeholder="https://…" autoComplete="off" spellCheck={false} />
+          <input className="input" inputMode="url" value={form.jobLink} onChange={set('jobLink')} maxLength={FIELD_MAX.jobLink} placeholder="https://…" autoComplete="off" spellCheck={false} />
         </Field>
 
         {matches.length > 0 && (
@@ -234,6 +234,7 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
             list="referrer-suggestions"
             value={form.referrer}
             onChange={onReferrerName}
+            maxLength={FIELD_MAX.referrer}
             placeholder="Their name"
             autoComplete="off"
           />
@@ -256,6 +257,7 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
               setAutoLinkedIn(null)
             }}
             onBlur={() => setLinkedInTouched(true)}
+            maxLength={FIELD_MAX.referrerLinkedIn}
             placeholder="linkedin.com/in/…"
             autoComplete="off"
             spellCheck={false}
@@ -263,10 +265,10 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
         </Field>
 
         <Field label="Location">
-          <input className="input" value={form.location} onChange={set('location')} placeholder="e.g. Bengaluru / Remote" />
+          <input className="input" value={form.location} onChange={set('location')} maxLength={FIELD_MAX.location} placeholder="e.g. Bengaluru / Remote" />
         </Field>
         <Field label="Source">
-          <input className="input" list="source-suggestions" value={form.source} onChange={set('source')} placeholder="Where you found it" />
+          <input className="input" list="source-suggestions" value={form.source} onChange={set('source')} maxLength={FIELD_MAX.source} placeholder="Where you found it" />
           <datalist id="source-suggestions">
             {SOURCE_SUGGESTIONS.map((s) => (
               <option key={s} value={s} />
@@ -274,7 +276,7 @@ export function JobForm({ job, prefill, jobs, statuses, statusById, onSave, onDe
           </datalist>
         </Field>
         <Field label="Notes" className="span-2">
-          <textarea className="input" rows={3} value={form.notes} onChange={set('notes')} placeholder="Recruiter name, OA deadline, salary range…" />
+          <textarea className="input" rows={3} value={form.notes} onChange={set('notes')} maxLength={FIELD_MAX.notes} placeholder="Recruiter name, OA deadline, salary range…" />
         </Field>
       </form>
 

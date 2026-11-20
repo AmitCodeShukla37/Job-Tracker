@@ -1,5 +1,5 @@
 // SQLite storage through libSQL: a local file on your computer, or Turso (hosted SQLite) on Vercel.
-// One database holds the users, sessions, sign-in attempts, follows, blocks, statuses and jobs.
+// One database holds the users, sessions, sign-in attempts, follows, blocks, messages, statuses and jobs.
 // Every query that touches someone's data is scoped by their user id.
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
@@ -172,7 +172,28 @@ export const MIGRATIONS = [
      ) STRICT`,
     'CREATE INDEX blocks_blocked ON blocks (blocked_id)',
   ],
+  // 6: messages between two people while one of them follows the other.
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:6', datetime('now'))",
+    `CREATE TABLE messages (
+       id           INTEGER PRIMARY KEY AUTOINCREMENT,
+       sender_id    INTEGER NOT NULL,
+       recipient_id INTEGER NOT NULL,
+       body         TEXT NOT NULL,
+       created_at   TEXT NOT NULL,
+       read_at      TEXT
+     ) STRICT`,
+    'CREATE INDEX messages_pair ON messages (sender_id, recipient_id, id)',
+    'CREATE INDEX messages_unread ON messages (recipient_id, read_at)',
+  ],
 ]
+
+// Two people may message each other while one follows the other (accepted) and neither has blocked
+// the other. Arguments: canMessageArgs(a, b).
+const CAN_MESSAGE = `EXISTS (SELECT 1 FROM connections WHERE status = 'accepted' AND ((viewer_id = ? AND owner_id = ?) OR (viewer_id = ? AND owner_id = ?)))
+  AND NOT EXISTS (SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?))`
+const canMessageArgs = (a, b) => [a, b, b, a, a, b, b, a]
+const PREVIEW_MAX = 140 // characters of the last message shown in the conversation list
 
 const BUMP_USERNAMES = `INSERT INTO meta (key, value) VALUES ('usernamesVersion', '1')
   ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
@@ -454,6 +475,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             { sql: 'DELETE FROM connections WHERE viewer_id = ? OR owner_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM username_changes WHERE user_id = ?', args: [userId] },
+            { sql: 'DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM users WHERE id = ?', args: [userId] },
             BUMP_USERNAMES,
           ],
@@ -732,6 +754,104 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           blocked: Number(r.blocked) === 1,
         }))
       }),
+
+    // ----- messages -----
+    /** May a and b message each other right now? */
+    canMessage: (a, b) => run(async () => Number((await one(`SELECT ${CAN_MESSAGE} AS ok`, canMessageArgs(a, b))).ok) === 1),
+
+    /** Store a message, but only if `from` may message `to` at this moment (one atomic statement). null if not. */
+    sendMessage: (from, to, body, at) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `INSERT INTO messages (sender_id, recipient_id, body, created_at) SELECT ?, ?, ?, ? WHERE ${CAN_MESSAGE} RETURNING id`,
+          args: [from, to, body, at, ...canMessageArgs(from, to)],
+        })
+        return rows[0] ? { id: Number(rows[0].id), fromMe: true, body, at } : null
+      }),
+
+    /**
+     * The conversation between me and other: the newest `limit` messages (or older ones, before an id),
+     * or every message after an id (for polling). Marks the ones they sent me as read.
+     * { messages: [{ id, fromMe, body, at }] oldest first, hasMore, seenUpTo: the last of mine they've read }
+     */
+    readConversation: (me, other, { after = null, before = null, at, limit = 50 }) =>
+      run(async () => {
+        const pair = '((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))'
+        const columns = 'SELECT id, sender_id, body, created_at FROM messages'
+        let select
+        if (after != null) select = { sql: `${columns} WHERE ${pair} AND id > ? ORDER BY id LIMIT 500`, args: [me, other, other, me, after] }
+        else if (before != null) select = { sql: `${columns} WHERE ${pair} AND id < ? ORDER BY id DESC LIMIT ?`, args: [me, other, other, me, before, limit + 1] }
+        else select = { sql: `${columns} WHERE ${pair} ORDER BY id DESC LIMIT ?`, args: [me, other, other, me, limit + 1] }
+        const [, found, seen] = await client.batch(
+          [
+            { sql: 'UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL', args: [at, me, other] },
+            select,
+            { sql: 'SELECT max(id) AS id FROM messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NOT NULL', args: [me, other] },
+          ],
+          'write',
+        )
+        let messages = found.rows.map((r) => ({ id: Number(r.id), fromMe: Number(r.sender_id) === me, body: String(r.body), at: String(r.created_at) }))
+        let hasMore = false
+        if (after == null) {
+          hasMore = messages.length > limit
+          messages = messages.slice(0, limit).reverse()
+        }
+        return { messages, hasMore, seenUpTo: seen.rows[0]?.id == null ? null : Number(seen.rows[0].id) }
+      }),
+
+    /**
+     * Everyone `me` can message, plus anyone they have messages with; never anyone blocked either way.
+     * [{ userId, username, name, canMessage, unread, last: { body, at, fromMe } | null }], newest first.
+     */
+    listChats: (me) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `WITH partners AS (
+                   SELECT owner_id AS other FROM connections WHERE viewer_id = :me AND status = 'accepted'
+                   UNION SELECT viewer_id FROM connections WHERE owner_id = :me AND status = 'accepted'
+                   UNION SELECT recipient_id FROM messages WHERE sender_id = :me
+                   UNION SELECT sender_id FROM messages WHERE recipient_id = :me
+                 )
+                 SELECT u.id, u.username, u.name,
+                        EXISTS (SELECT 1 FROM connections c WHERE c.status = 'accepted'
+                                  AND ((c.viewer_id = :me AND c.owner_id = u.id) OR (c.viewer_id = u.id AND c.owner_id = :me))) AS connected,
+                        (SELECT count(*) FROM messages m WHERE m.sender_id = u.id AND m.recipient_id = :me AND m.read_at IS NULL) AS unread,
+                        lm.body AS last_body, lm.created_at AS last_at, lm.sender_id AS last_sender
+                 FROM partners p
+                 JOIN users u ON u.id = p.other
+                 LEFT JOIN messages lm ON lm.id = (SELECT max(m.id) FROM messages m
+                                                   WHERE (m.sender_id = :me AND m.recipient_id = u.id) OR (m.sender_id = u.id AND m.recipient_id = :me))
+                 WHERE u.id <> :me AND u.username IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = :me))`,
+          args: { me },
+        })
+        const chats = rows.map((r) => ({
+          userId: Number(r.id),
+          username: String(r.username),
+          name: String(r.name ?? ''),
+          canMessage: Number(r.connected) === 1,
+          unread: Number(r.unread),
+          last: r.last_at == null ? null : { body: [...String(r.last_body)].slice(0, PREVIEW_MAX).join(''), at: String(r.last_at), fromMe: Number(r.last_sender) === me },
+        }))
+        // Newest conversation first; people you haven't messaged yet after them, by name.
+        const label = (c) => (c.name || c.username).toLocaleLowerCase()
+        return chats.sort((a, b) => (b.last?.at ?? '').localeCompare(a.last?.at ?? '') || label(a).localeCompare(label(b)))
+      }),
+
+    /** Messages waiting for `me` to read (from anyone not blocked either way). */
+    unreadMessages: (me) =>
+      run(async () =>
+        Number(
+          (
+            await one(
+              `SELECT count(*) AS n FROM messages m WHERE m.recipient_id = ? AND m.read_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = m.recipient_id AND b.blocked_id = m.sender_id)
+                                                        OR (b.blocker_id = m.sender_id AND b.blocked_id = m.recipient_id))`,
+              [me],
+            )
+          ).n,
+        ),
+      ),
 
     /** May viewerId see ownerId's applications right now? */
     canView: (viewerId, ownerId) =>

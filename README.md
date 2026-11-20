@@ -11,6 +11,7 @@ A job-application tracker where everyone has a private dashboard and profile. Pe
 - **Referrals**: record who referred you and their LinkedIn profile, shown in a "Referred by" column.
 - **Your profile**: your details, your progress (applications over time, by status), your referral contacts, the companies you've applied to, your previous applications, and how many people you follow and who follow you.
 - **People** (see below): search by name or username, follow, see followers and following, and block.
+- **Messages**: chat with anyone you follow or who follows you.
 - **Admin mode** for the site owner: add and delete users, reset passwords, open or close sign-ups.
 - **Backup**: export JSON or CSV, import or merge a JSON backup.
 
@@ -32,6 +33,14 @@ A job-application tracker where everyone has a private dashboard and profile. Pe
   - Any following between you ends, in both directions.
   - For them, your profile **doesn't exist**: they can't find you in search, open your profile or send you a request, and they get exactly the same answers as for a username nobody has.
   - **Unblock** from the Blocked list or their profile. Old follows don't come back; they would have to follow you again.
+
+## Messages
+
+- You can message someone while either of you follows the other (the follow request has been accepted) and neither has blocked the other. Use **Message** on their profile or in your Followers / Following lists, or open **Messages**.
+- **Messages** lists your conversations, newest first, with unread counts; the badge in the navigation shows how many are unread. An open conversation picks up new messages within a few seconds, and shows **Seen** once they've read your last message.
+- Enter sends; Shift+Enter starts a new line. Messages can be up to 2,000 characters.
+- If neither of you follows the other any more, the conversation stays readable but nobody can send until one of you follows again. Blocking hides it from both of you. Deleting an account deletes its messages.
+- Only the two of you can read a conversation; the admin can't.
 
 ## Admin mode
 
@@ -93,6 +102,7 @@ If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIV
 - **Following and blocking**:
   - Access to someone's applications is checked against the database on every request, so unfollowing, removing a follower or blocking takes effect immediately.
   - Followers never see your notes or your status history, and nobody else ever sees your email.
+  - Whether two people may message each other is checked in the same database statement that stores the message.
 - **Usernames**:
   - Unique (enforced by the database).
   - Availability checks first go through a **Bloom filter**, so most "is this free?" questions need only a tiny version read instead of a username lookup. A "maybe taken" answer is always confirmed by the database, so the filter can't wrongly refuse or allow a name.
@@ -100,7 +110,7 @@ If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIV
 - **Sign-in**:
   - A wrong password and an unknown email get the same answer in the same time.
   - Sign-ins are limited to 5 per address per 15 minutes (a successful sign-in doesn't wipe earlier failed guesses), and new accounts to 5 per address per hour, counted in the database so the limits hold on Vercel too.
-  - Searches, profile views, follow requests and username checks are rate-limited too.
+  - Searches, profile views, follow requests, messages and username checks are rate-limited too.
   - Temporary passwords must be changed at the first sign-in.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api` (`Secure` online), stored only as a SHA-256 hash. It expires after 14 days. Changing your password signs out your other sessions.
 - **Requests**:
@@ -148,5 +158,5 @@ server/
 src/
   lib/             shared logic (usernames and names, duplicate matching, referrers, statuses, jobs, profile stats, import/export)
   backends/api.js  browser side of the API
-  components/      Dashboard, Profile, People, Admin, sign-in/sign-up and the rest of the screens
+  components/      Dashboard, Profile, People, Messages, Admin, sign-in/sign-up and the rest of the screens
 ```
