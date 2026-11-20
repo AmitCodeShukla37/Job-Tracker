@@ -3,6 +3,7 @@ import { colorVar } from '../lib/constants.js'
 import { cls, formatDate, safeHref } from '../lib/format.js'
 import { computeProfile, filterApplications, percentLabel } from '../lib/profileStats.js'
 import { Icon } from './Icon.jsx'
+import { Avatar, Headline } from './Person.jsx'
 import { ReferrerLink } from './Referrer.jsx'
 import { StatusChip } from './Status.jsx'
 import './Profile.css'
@@ -12,7 +13,8 @@ import './Profile.css'
  * companies applied to and previous applications. Nothing here edits anything.
  *
  * <Profile
- *   person={{ name, username, email?, memberSince? }}   // email / memberSince only on your own profile
+ *   person={{ name, username, email?, memberSince?,     // email / memberSince only on your own profile
+ *             id | userId, avatarVersion, company, jobTitle, college }}  // photo and headline (details only)
  *   counts={{ followers, following } | null}           // null while loading (or when loading failed)
  *   countsFailed={false}                                // true: loading the counts failed (says so, not "loading")
  *   onRetryCounts={() => {}}                            // offered as "Try again" when countsFailed
@@ -106,6 +108,7 @@ export default function Profile({
       {details && (
         <Details
           titleId={titleId}
+          person={person}
           name={name}
           username={username}
           email={readOnly ? '' : str(person?.email)}
@@ -126,17 +129,15 @@ export default function Profile({
 
 /* ---------- 1. Details ---------- */
 
-function Details({ titleId, name, username, email, since, counts, countsFailed, onRetryCounts, onOpenPeople }) {
-  const initial = [...(name || username || '?')][0].toLocaleUpperCase()
+function Details({ titleId, person, name, username, email, since, counts, countsFailed, onRetryCounts, onOpenPeople }) {
   return (
     <header className="card profile-details">
-      <span className="profile-avatar" aria-hidden="true">
-        {initial}
-      </span>
+      <Avatar person={{ ...person, name, username }} className="profile-avatar" />
       <div className="profile-ident">
         <h2 id={titleId} className="profile-title">
           {name || (username ? `@${username}` : 'Profile')}
         </h2>
+        <Headline person={person} className="profile-headline" />
         {name && username && <p className="profile-handle">@{username}</p>}
         {(email || since) && (
           <p className="profile-meta">

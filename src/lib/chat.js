@@ -57,6 +57,23 @@ export function nameForType(name, type) {
   return dot > 0 && extensions.includes(name.slice(dot + 1).toLowerCase()) ? name : `${name}.${extensions[0]}`
 }
 
+/**
+ * What a file really is, from its first bytes (not its name or what the browser says), if it is a type
+ * we accept; null otherwise. head: the file's first 1 KB (or all of it), as bytes (Uint8Array, Buffer or
+ * ArrayBuffer). The server checks every upload with this; the browser can too, before uploading anything.
+ */
+export function sniffFileType(head) {
+  const bytes = head instanceof ArrayBuffer ? new Uint8Array(head) : head
+  if (!bytes?.length) return null
+  const text = (from, to) => String.fromCharCode(...bytes.subarray(from, to)) // one character per byte
+  if (text(0, 1024).includes('%PDF-')) return 'application/pdf'
+  if (bytes[0] === 0x89 && text(1, 4) === 'PNG') return 'image/png'
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (text(0, 6) === 'GIF87a' || text(0, 6) === 'GIF89a') return 'image/gif'
+  if (text(0, 4) === 'RIFF' && text(8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
+
 /** Why this file can't be attached, or null. */
 export function attachmentProblem({ type, size }) {
   if (!ATTACHMENT_TYPES[type]) return 'Only PDFs and images (PNG, JPG, GIF or WebP) can be attached.'

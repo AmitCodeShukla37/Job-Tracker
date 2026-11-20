@@ -1,4 +1,5 @@
-// Usernames and display names: how people find each other. Shared by the server and the browser.
+// Usernames, display names and the other details on a profile (company, role, college, photo): how people
+// find each other. Shared by the server and the browser.
 // A username is 3-20 characters: lowercase letters, digits, "_" and "."; starts with a letter; no trailing
 // or double dot. Everyone chooses their own; it can be changed at most USERNAME_CHANGES_PER_YEAR times in
 // any 365 days (choosing the first one doesn't count).
@@ -7,7 +8,7 @@ export const USERNAME_MIN = 3
 export const USERNAME_MAX = 20
 
 const RESERVED = new Set([
-  'admin', 'administrator', 'root', 'support', 'help', 'system', 'jobtracker', 'referwise', 'api', 'null', 'undefined',
+  'admin', 'administrator', 'root', 'support', 'help', 'system', 'jobtracker', 'referwise', 'referbuddy', 'api', 'null', 'undefined',
   'me', 'you', 'everyone', 'owner',
 ])
 
@@ -78,3 +79,24 @@ export function nameProblem(name) {
   if (!NAME_VISIBLE.test(name)) return 'Enter your name.'
   return null
 }
+
+// ---------- profile details: company, role (job title) and college, all optional ----------
+export const DETAIL_MAX = 100
+
+/** A profile detail in canonical form, cleaned like a display name (NFKC, whitespace collapsed, trimmed). */
+export const normalizeDetail = normalizeName
+
+/** Why a (normalized) profile detail can't be used, or null when it is fine. Empty is fine: they're optional. */
+export function detailProblem(value) {
+  if (!value) return null
+  if ([...value].length > DETAIL_MAX) return `Use at most ${DETAIL_MAX} characters.`
+  if (NAME_FORBIDDEN.test(value) || NAME_HIDDEN.test(value)) return 'Remove the hidden control characters.'
+  if (!NAME_VISIBLE.test(value)) return 'Use visible characters, or leave it empty.'
+  return null
+}
+
+// ---------- profile photos ----------
+/** Photo types people can upload (checked against the file's first bytes, not just this label). */
+export const AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp']
+/** The largest photo the server accepts, in bytes (shrink bigger ones in the browser first). */
+export const AVATAR_MAX = 512 * 1024

@@ -3,7 +3,18 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
 import { STATUS_LABEL_MAX, oversizedJobProblem, sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
-import { USERNAME_CHANGES_PER_YEAR, nameProblem, normalizeName, normalizeUsername, usernameProblem } from '../src/lib/username.js'
+import {
+  AVATAR_MAX,
+  AVATAR_TYPES,
+  USERNAME_CHANGES_PER_YEAR,
+  detailProblem,
+  nameProblem,
+  normalizeDetail,
+  normalizeName,
+  normalizeUsername,
+  usernameProblem,
+} from '../src/lib/username.js'
+import { SEEN_EVERY_MS, presenceAt } from '../src/lib/presence.js'
 import {
   ATTACHMENT_PART,
   EDIT_WINDOW_MINUTES,
@@ -12,11 +23,14 @@ import {
   attachmentProblem,
   cleanFileName,
   cleanMessage,
+  formatBytes,
   messageProblem,
   nameForType,
+  sniffFileType,
 } from '../src/lib/chat.js'
 import { createUsernameIndex } from './bloom.js'
 import { pepperFingerprint } from './config.js'
+import { createMessageBox } from './crypto.js'
 import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
 
 export const SESSION_COOKIE = 'jt_session'
@@ -112,18 +126,6 @@ function sameOriginJsonOnly(req, res, next) {
 }
 const RAW_UPLOAD_PATH = new RegExp('^/chats/[0-9]+/attachments/[0-9]+/parts/[0-9]+$')
 
-/** What a file really is, from its first bytes (not its name), if it is one we accept. */
-function sniffFileType(head) {
-  if (!head || !head.length) return null
-  const text = (from, to) => head.subarray(from, to).toString('latin1')
-  if (head.subarray(0, 1024).includes('%PDF-', 0, 'latin1')) return 'application/pdf'
-  if (head[0] === 0x89 && text(1, 4) === 'PNG') return 'image/png'
-  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg'
-  if (text(0, 6) === 'GIF87a' || text(0, 6) === 'GIF89a') return 'image/gif'
-  if (text(0, 4) === 'RIFF' && text(8, 12) === 'WEBP') return 'image/webp'
-  return null
-}
-
 /** Validate a { upsert, remove, statuses } change set from the browser. */
 function parseChanges(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Invalid request.')
@@ -181,6 +183,32 @@ function readName(value) {
   return name
 }
 
+/** A profile detail (company, jobTitle or college): undefined when not given (it stays as it is), '' to remove it. */
+function readDetail(value, field) {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') throw new HttpError(400, 'Invalid request.', { field })
+  const detail = normalizeDetail(value)
+  const problem = detailProblem(detail)
+  if (problem) throw new HttpError(400, problem, { field })
+  return detail
+}
+
+/** { type, data: base64 } -> the photo; refused unless its bytes really are a JPG, PNG or WebP of at most 512 KB. */
+function readAvatar(body) {
+  const type = body?.type
+  if (!AVATAR_TYPES.includes(type)) throw new HttpError(400, 'Choose a JPG, PNG or WebP image.')
+  const data = typeof body?.data === 'string' ? body.data : ''
+  // Strict base64: Node's decoder would silently skip anything else.
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length % 4 !== 0) throw new HttpError(400, "That image couldn't be read.")
+  const bytes = Buffer.from(data, 'base64')
+  if (bytes.length > AVATAR_MAX) throw new HttpError(413, `Photos can be at most ${formatBytes(AVATAR_MAX)}.`)
+  if (sniffFileType(bytes.subarray(0, 1024)) !== type) throw new HttpError(400, "That file isn't a real JPG, PNG or WebP image.")
+  return { type, bytes }
+}
+
+/** What everyone signed in sees of a person besides their name and username. */
+const personDetails = (u) => ({ avatarVersion: u.avatarVersion, company: u.company, jobTitle: u.jobTitle, college: u.college })
+
 function apiErrorHandler(err, req, res, next) {
   if (res.headersSent) return next(err)
   const status = Number(err.status || err.statusCode) || 500
@@ -218,7 +246,8 @@ export function createApp({
     login: { windowMs: 15 * MINUTE, max: 5 }, // failed sign-ins per address
     signup: { windowMs: 60 * MINUTE, max: 5 }, // new accounts per address
     request: { windowMs: 60 * MINUTE, max: 30 }, // follow requests per user
-    people: { windowMs: 10 * MINUTE, max: 300 }, // searches and profile views per user
+    people: { windowMs: 10 * MINUTE, max: 300 }, // searches and profile views per user (and strangers' conversations)
+    avatar: { windowMs: 10 * MINUTE, max: 600 }, // profile photos fetched per user (browsers keep each one for a year)
     chat: { windowMs: MINUTE, max: 30 }, // messages sent per user
     chatEdit: { windowMs: MINUTE, max: 60 }, // message edits and deletions per user
     attach: { windowMs: 60 * MINUTE, max: 40 }, // files attached per user
@@ -249,11 +278,30 @@ export function createApp({
   const currentUser = async (req) => {
     const token = tokenOf(req)
     if (token.length < 32 || token.length > 128) return null
-    return repo.sessionUser(tokenHash(token), now())
+    const t = now()
+    const user = await repo.sessionUser(tokenHash(token), t)
+    if (user) await noteSeen(user, t)
+    return user
   }
+  /**
+   * Online status: remember that this person is active. Written at most once per SEEN_EVERY_MS (the session
+   * read just said when it last was), so the frequent requests of an open tab cost no extra writes.
+   */
+  async function noteSeen(user, t) {
+    if (t - Date.parse(user.lastSeenAt) < SEEN_EVERY_MS) return // never seen: NaN, so it is recorded
+    try {
+      await repo.noteSeen(user.id, new Date(t).toISOString(), new Date(t - SEEN_EVERY_MS).toISOString())
+    } catch (err) {
+      console.error('Could not record when someone was last active:', err) // never fail the request for it
+    }
+  }
+  /** other's online status for me: only between connected people who haven't blocked each other, and who both share theirs. */
+  const presenceFor = (me, other, connectedUnblocked) =>
+    connectedUnblocked && me.showPresence && other.showPresence ? presenceAt(other.lastSeenAt, now()) : null
   const signupsOpen = async () => (await repo.getSetting('signupsOpen', 'true')) === 'true'
   const publicUser = (u) => ({
     id: u.id, email: u.email, name: u.name, username: u.username, role: u.role, mustChangePassword: u.mustChangePassword, createdAt: u.createdAt,
+    ...personDetails(u), showPresence: u.showPresence,
   })
   const usernames = createUsernameIndex(repo)
   /** 409 for a taken username, with free suggestions. */
@@ -264,9 +312,9 @@ export function createApp({
   // ---------- the pepper ----------
   let verifiedFingerprint = null
   /** The pepper, refusing one that differs from the pepper this database's passwords were made with. */
-  async function pepperForUse() {
+  async function pepperForUse(cannot = 'passwords cannot be checked') {
     const pepper = getPepper()
-    if (!pepper) throw new HttpError(500, 'The password pepper (JOB_TRACKER_PEPPER) is not set on the server, so passwords cannot be checked.')
+    if (!pepper) throw new HttpError(500, `The password pepper (JOB_TRACKER_PEPPER) is not set on the server, so ${cannot}.`)
     const fingerprint = pepperFingerprint(pepper)
     if (fingerprint !== verifiedFingerprint) {
       const stored = await repo.getSetting('pepperFingerprint')
@@ -286,6 +334,67 @@ export function createApp({
     if (verifiedFingerprint === fingerprint) return
     if (!(await repo.getSetting('pepperFingerprint'))) await repo.setSetting('pepperFingerprint', fingerprint)
     verifiedFingerprint = fingerprint
+  }
+
+  // ---------- encryption at rest (server/crypto.js): message texts and file pieces ----------
+  let box = null
+  let boxPepper = null
+  /** The keys for this pepper (one box per pepper, so the database's view of the upgrade is kept with it). */
+  const boxFor = (pepper) => {
+    if (!boxPepper?.equals(pepper)) [box, boxPepper] = [createMessageBox(pepper), pepper]
+    return box
+  }
+  const upgradeFailed = (err) => {
+    console.error('Encrypting the messages stored before encryption failed; it is tried again at the next start.', err)
+    return null
+  }
+  /**
+   * The upgrade of a database from before encryption (db.js): its first step, `prepared` (quick: the signed
+   * upgrade record), then `encrypted`, the old messages and files encrypted in the background. Only with a
+   * pepper proven right (its fingerprint is in the database): a wrong one would lock those messages away for
+   * good once the right one is back. Without one (`upgradeBox` null) only a database with nothing from before
+   * encryption is settled.
+   */
+  function upgradeStoredData(upgradeBox) {
+    const prepared = repo.prepareUpgrade(upgradeBox)
+    const encrypted = prepared.then((state) => (upgradeBox && state.legacy ? repo.encryptStoredData(upgradeBox) : null))
+    return { prepared, encrypted }
+  }
+  const startup = (async () => {
+    const pepper = getPepper()
+    const proven = Boolean(pepper) && (await repo.getSetting('pepperFingerprint')) === pepperFingerprint(pepper)
+    return upgradeStoredData(proven ? boxFor(pepper) : null)
+  })()
+  const startupPrepared = startup.then((upgrade) => upgrade.prepared).catch(() => null)
+  // In the background as the app starts (or later, see messageBox); app.locals lets tests wait for the latest run.
+  app.locals.encryptStoredData = startup.then((upgrade) => upgrade.encrypted).catch(upgradeFailed)
+  let lateUpgrade = null // started by a request, once the pepper was proven after the start
+
+  /**
+   * What encrypts and decrypts stored messages and files. Its key comes from the pepper, so without the
+   * pepper, or with one this database wasn't made with, it fails the same clear way passwords do. Nothing is
+   * read or written before the upgrade's first step has settled, so nothing is encrypted before the upgrade
+   * record exists (db.js prepareUpgrade relies on that).
+   */
+  async function messageBox() {
+    const pepper = await pepperForUse('messages cannot be read or sent')
+    const current = boxFor(pepper)
+    await startupPrepared
+    if ((await repo.upgradeState(current)).waiting) {
+      // Messages from before encryption, but the pepper wasn't proven right when the app started.
+      if (verifiedFingerprint !== pepperFingerprint(pepper)) {
+        throw new HttpError(503, "Messages are being upgraded. The site's admin needs to sign in once; then try again.")
+      }
+      if (!lateUpgrade) {
+        lateUpgrade = upgradeStoredData(current)
+        app.locals.encryptStoredData = lateUpgrade.encrypted.catch(upgradeFailed)
+        lateUpgrade.prepared.catch(() => {
+          lateUpgrade = null // tried again by the next request
+        })
+      }
+      await lateUpgrade.prepared
+    }
+    return current
   }
 
   // Argon2id needs 64 MiB per hash: cap how many run at once. The slot is taken before any await.
@@ -528,6 +637,47 @@ export function createApp({
     res.json({ name })
   })
 
+  /** Show your online status to the people you're connected to (you see theirs only while you share yours). */
+  api.post('/account/presence', async (req, res) => {
+    if (typeof req.body?.show !== 'boolean') throw new HttpError(400, 'Invalid request.')
+    await repo.setShowPresence(req.user.id, req.body.show)
+    res.json({ showPresence: req.body.show })
+  })
+
+  /** Your company, role and college, all optional: { company, jobTitle, college }; '' removes one. */
+  api.post('/account/profile', async (req, res) => {
+    const fields = ['company', 'jobTitle', 'college']
+    const details = Object.fromEntries(fields.map((field) => [field, readDetail(req.body?.[field], field)]))
+    res.json(await repo.setProfileDetails(req.user.id, details))
+  })
+
+  /** Your photo: { type, data: base64 }. Replacing it gives it a new version, so nobody sees the old one cached. */
+  api.put('/account/avatar', async (req, res) => {
+    const { type, bytes } = readAvatar(req.body)
+    res.json({ avatarVersion: await repo.setAvatar(req.user.id, type, bytes, new Date(now()).toISOString()) })
+  })
+
+  api.delete('/account/avatar', async (req, res) => {
+    await repo.deleteAvatar(req.user.id)
+    res.json({ avatarVersion: 0 })
+  })
+
+  /**
+   * Someone's photo, for anyone signed in except people they've blocked. The browser keeps it for a year
+   * under its version (/api/avatars/<id>?v=<avatarVersion>): a new photo always gets a new version. Asked for
+   * under another version, the current photo is sent without being cached. Limited per person, so nobody can
+   * collect everyone's photo by trying every id.
+   */
+  api.get('/avatars/:userId', async (req, res) => {
+    const ownerId = readUserId(req.params.userId)
+    await countAttempt(res, `avatar:${req.user.id}`, limit.avatar, now())
+    const photo = await repo.readAvatar(req.user.id, ownerId)
+    if (!photo) throw new HttpError(404, 'No photo.')
+    if (req.query.v === String(photo.version)) res.set('Cache-Control', 'private, max-age=31536000, immutable')
+    res.set({ 'Content-Type': photo.type, 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline' })
+    res.send(photo.data)
+  })
+
   // Your own jobs and statuses.
   api.get('/data', async (req, res) => {
     res.json(await repo.readState(req.user.id))
@@ -589,7 +739,10 @@ export function createApp({
     res.json({ people: await repo.searchPeople(req.user.id, text) })
   })
 
-  /** A profile. Anyone can see the name, username and counts; applications only unlock for accepted followers. */
+  /**
+   * A profile. Anyone can see the name, username, details and counts; applications only unlock for accepted
+   * followers; online status only shows between connected people who both share it.
+   */
   people.get('/:key', async (req, res) => {
     await countAttempt(res, `people:${req.user.id}`, limit.people, now())
     const key = req.params.key
@@ -601,10 +754,13 @@ export function createApp({
       : await repo.relationship(req.user.id, person.id)
     if (rel.blockedYou) throw noProfile()
     const counts = await repo.followCounts(person.id)
+    const connected = rel.following === 'yes' || rel.followsYou
     res.json({
       userId: person.id,
       username: person.username,
       name: person.name,
+      ...personDetails(person),
+      presence: presenceFor(req.user, person, connected && !rel.blocked),
       isYou,
       following: rel.following,
       followsYou: rel.followsYou,
@@ -622,7 +778,7 @@ export function createApp({
 
   /** { followers, following, requests, requested, blocked } */
   friends.get('/', async (req, res) => {
-    res.json(await repo.listConnections(req.user.id))
+    res.json(await repo.listConnections(req.user.id, now()))
   })
 
   /** Follow: ask to see someone's applications ({ username } or { userId }). */
@@ -671,9 +827,13 @@ export function createApp({
 
   /** Block: your profile stops existing for them, and any following between you ends. */
   friends.post('/block', async (req, res) => {
-    const person = await personOr404(req.user, req.body ?? {})
+    const body = req.body ?? {}
+    const person = await personOr404(req.user, body)
     if (person.id === req.user.id) throw new HttpError(400, "You can't block yourself.")
-    await repo.block(req.user.id, person.id, new Date(now()).toISOString())
+    // Refused if they blocked you meanwhile (from then on you don't exist for each other, and you never block each other both).
+    if (!(await repo.block(req.user.id, person.id, new Date(now()).toISOString()))) {
+      throw typeof body.username === 'string' ? noUsername(body.username) : noProfile()
+    }
     res.json({ ok: true })
   })
 
@@ -696,7 +856,7 @@ export function createApp({
       throw new HttpError(403, `Follow @${owner.username} to see their applications.`, { locked: true })
     }
     res.json({
-      owner: { userId: owner.id, username: owner.username, name: owner.name, followsYou: await repo.canView(ownerId, req.user.id) },
+      owner: { userId: owner.id, username: owner.username, name: owner.name, ...personDetails(owner), followsYou: await repo.canView(ownerId, req.user.id) },
       ...(await repo.readShared(ownerId)),
     })
   })
@@ -711,13 +871,39 @@ export function createApp({
 
   /** Everyone you can message, plus anyone you have messages with, newest conversation first. */
   chats.get('/', async (req, res) => {
-    const list = await repo.listChats(req.user.id)
+    const list = await repo.listChats(req.user.id, { box: await messageBox(), now: now() })
     res.json({ chats: list, unread: list.reduce((n, c) => n + c.unread, 0) })
   })
 
   /** Just the number of unread messages (for the navigation badge). */
   chats.get('/unread', async (req, res) => {
     res.json({ unread: await repo.unreadMessages(req.user.id) })
+  })
+
+  const STALE_UPLOAD_MS = 24 * 60 * 60 * 1000 // unsent uploads expire after a day
+  /** Uploads started before this (by the app's clock) have expired: they can't be continued or sent. */
+  const staleBefore = (t = now()) => new Date(t - STALE_UPLOAD_MS).toISOString()
+  const noUpload = () => new HttpError(404, 'That upload is not available any more. Attach the file again.')
+  const notRealFile = () => new HttpError(400, "That file isn't a real PDF or image (PNG, JPG, GIF or WebP), so it can't be sent.")
+
+  // ---------- files you've sent (above the "/:userId" routes, which would take "files" for a user id) ----------
+  /** Every file you've sent that still exists, also in messages you hid or cleared; and how much of your quota is used. */
+  chats.get('/files', async (req, res) => {
+    const { files, used } = await repo.sentFiles(req.user.id, staleBefore())
+    res.json({ files, used, quota: attachmentQuota })
+  })
+
+  /**
+   * Delete a file you sent, for everyone: its message is erased for both of you. This works even where the
+   * conversation no longer shows that message (you hid it, cleared the chat, or one of you blocked the
+   * other), because files count against your quota until they are deleted, and freeing it is up to you.
+   */
+  chats.delete('/files/:attachmentId', async (req, res) => {
+    const id = readMessageId(req.params.attachmentId)
+    await countAttempt(res, `chat-edit:${req.user.id}`, limit.chatEdit, now())
+    const messageId = await repo.deleteSentFile(req.user.id, id, new Date(now()).toISOString())
+    if (messageId == null) throw new HttpError(404, "That isn't a file you sent, or it was already deleted.")
+    res.json({ ok: true, messageId })
   })
 
   /** The other person in a conversation: 404 if there is none for you (or they blocked you), 403 if you blocked them. */
@@ -737,26 +923,32 @@ export function createApp({
   }
 
   /**
-   * A conversation: the newest messages, older ones (?before=id), newer ones (?after=id), or everything
-   * new or changed since a version (?since=version: new, edited and deleted messages). Marks theirs as read.
+   * A conversation: the newest messages, older ones (?before=id), newer ones (?after=id), or what is new
+   * or changed since a version (?since=version: new, edited and deleted messages in version order, at most
+   * 200, with more: true when there are further ones; and `hidden`, the ids of messages you deleted for
+   * yourself meanwhile, maybe in another tab). `version` is where the next ?since= poll starts. Marks
+   * theirs as read. `person` comes with every reply, polls too, so their online status stays current.
    */
   chats.get('/:userId', async (req, res) => {
     const other = await chatPartner(req)
     const since = messageCursor(req.query.since)
     const after = since == null ? messageCursor(req.query.after) : null
     const before = since == null && after == null ? messageCursor(req.query.before) : null
-    const conversation = await repo.readConversation(req.user.id, other.id, { since, after, before, at: new Date(now()).toISOString() })
-    res.json({
-      person: { userId: other.id, username: other.username, name: other.name },
-      canMessage: await repo.canMessage(req.user.id, other.id),
-      ...conversation,
-    })
+    const box = await messageBox()
+    const { history, ...conversation } = await repo.readConversation(req.user.id, other.id, { box, since, after, before, at: new Date(now()).toISOString() })
+    // With someone you've never had a message with and aren't connected to, all this gives is their name and
+    // details, so it counts like a profile view (nobody collects everyone's details by trying every id).
+    if (!history && !conversation.canMessage) await countAttempt(res, `people:${req.user.id}`, limit.people, now())
+    // canMessage: connected, and neither has blocked the other (the same rule online status needs).
+    const presence = presenceFor(req.user, other, conversation.canMessage)
+    res.json({ person: { userId: other.id, username: other.username, name: other.name, ...personDetails(other), presence }, ...conversation })
   })
 
   /** Send a message: { body } and/or { attachmentId } (a file uploaded below), with an optional caption as body. */
   chats.post('/:userId', async (req, res) => {
     const other = await chatPartner(req)
     const attachmentId = req.body?.attachmentId == null ? null : readMessageId(req.body.attachmentId)
+    const box = await messageBox()
     let body
     if (attachmentId == null) {
       if (typeof req.body?.body !== 'string') throw new HttpError(400, 'Write a message first.')
@@ -766,28 +958,38 @@ export function createApp({
     } else {
       body = typeof req.body?.body === 'string' ? cleanMessage(req.body.body) : '' // the caption is optional
       if ([...body].length > MESSAGE_MAX) throw new HttpError(400, messageProblem(body))
-      await checkUploaded(req.user.id, other.id, attachmentId)
+      await checkUploaded(req.user.id, other.id, attachmentId, box)
     }
     await countAttempt(res, `chat:${req.user.id}`, limit.chat, now())
-    const message = await repo.sendMessage(req.user.id, other.id, body, new Date(now()).toISOString(), attachmentId)
+    const t = now()
+    const attachment = attachmentId == null ? null : { id: attachmentId, staleBefore: staleBefore(t) }
+    const message = await repo.sendMessage(req.user.id, other.id, body, new Date(t).toISOString(), { attachment, box })
     if (!message) {
+      // Still allowed to message them, so the file changed since it was checked (sent from another tab,
+      // thrown away, or expired): say which.
+      if (attachment && (await repo.canMessage(req.user.id, other.id))) {
+        await checkUploaded(req.user.id, other.id, attachmentId, box)
+        throw noUpload()
+      }
       throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
     }
     res.json({ message })
   })
 
   // ---------- attachments: PDFs and images up to 5 MB, sent and fetched in 1 MB pieces ----------
-  const STALE_UPLOAD_MS = 24 * 60 * 60 * 1000 // unsent uploads are thrown away after a day
-  const noUpload = () => new HttpError(404, 'That upload is not available any more. Attach the file again.')
-
-  /** Refuses a file that isn't yours to send to this person, isn't complete, or isn't the type it claims. */
-  async function checkUploaded(me, otherId, attachmentId) {
-    const upload = await repo.attachmentStatus(attachmentId)
+  /**
+   * Refuses a file that isn't yours to send to this person, has expired, isn't complete, or isn't the type
+   * it claims (its first piece is decrypted with `box` to check). A file of the wrong type, or whose first
+   * piece fails verification, is thrown away, so it stops counting against your quota at once.
+   */
+  async function checkUploaded(me, otherId, attachmentId, box) {
+    const upload = await repo.attachmentStatus(attachmentId, staleBefore(), box)
     if (!upload || upload.uploaderId !== me || upload.recipientId !== otherId) throw noUpload()
     if (upload.sentAt) throw new HttpError(409, 'That file was already sent.')
     if (upload.have !== upload.parts || upload.bytes !== upload.size) throw new HttpError(400, "That file hasn't finished uploading.")
     if (sniffFileType(upload.head) !== upload.type) {
-      throw new HttpError(400, "That file isn't a real PDF or image (PNG, JPG, GIF or WebP), so it can't be sent.")
+      await repo.discardUpload(me, otherId, attachmentId)
+      throw notRealFile()
     }
     return upload
   }
@@ -811,11 +1013,16 @@ export function createApp({
       size,
       parts,
       at: new Date(t).toISOString(),
-      staleBefore: new Date(t - STALE_UPLOAD_MS).toISOString(),
+      staleBefore: staleBefore(t),
       quota: attachmentQuota,
     })
     if (outcome.result === 'quota') {
-      throw new HttpError(413, `You've sent ${Math.round(attachmentQuota / 1024 / 1024)} MB of files in total. Delete some of the files you sent (for everyone) to send more.`)
+      const pending = outcome.pending ? ` (${formatBytes(outcome.pending)} of it by uploads that weren't sent, freed within a day)` : ''
+      throw new HttpError(
+        413,
+        `Your files can take up ${formatBytes(attachmentQuota)} in all, and ${formatBytes(outcome.used)} is in use${pending}. Delete some files you've sent (for everyone) to make room.`,
+        { used: outcome.used, quota: attachmentQuota },
+      )
     }
     if (outcome.result !== 'ok') {
       throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
@@ -823,7 +1030,11 @@ export function createApp({
     res.json({ attachmentId: outcome.id, partSize: ATTACHMENT_PART, parts })
   })
 
-  /** One piece of a file being uploaded: raw bytes, exactly partSize long (the last one: whatever is left). */
+  /**
+   * One piece of a file being uploaded: raw bytes, exactly partSize long (the last one: whatever is left).
+   * A stored piece never changes: sending it again is fine (200) but keeps the first copy, so the bytes
+   * whose type was checked are the bytes that get sent.
+   */
   chats.put(
     '/:userId/attachments/:attachmentId/parts/:part',
     express.raw({ type: 'application/octet-stream', limit: ATTACHMENT_PART + 1024 }),
@@ -831,28 +1042,54 @@ export function createApp({
       const other = await chatPartner(req)
       const id = readMessageId(req.params.attachmentId)
       const part = Number(req.params.part)
-      const upload = await repo.attachmentStatus(id)
+      const box = await messageBox()
+      const expiry = staleBefore()
+      const upload = await repo.attachmentStatus(id, expiry)
       if (!upload || upload.uploaderId !== req.user.id || upload.recipientId !== other.id) throw noUpload()
       if (upload.sentAt) throw new HttpError(409, 'That file was already sent.')
       if (!Number.isSafeInteger(part) || part < 0 || part >= upload.parts) throw new HttpError(400, 'Invalid piece.')
       const expected = part < upload.parts - 1 ? ATTACHMENT_PART : upload.size - ATTACHMENT_PART * (upload.parts - 1)
       if (!Buffer.isBuffer(req.body) || req.body.length !== expected) throw new HttpError(400, 'That piece of the file has the wrong size.')
-      if (!(await repo.storeAttachmentPart(req.user.id, id, part, req.body))) throw noUpload()
+      // The type is checked when the first piece arrives, so a wrong file fails before the rest is sent.
+      if (part === 0 && sniffFileType(req.body.subarray(0, 1024)) !== upload.type) {
+        await repo.discardUpload(req.user.id, other.id, id)
+        throw notRealFile()
+      }
+      const stored = await repo.storeAttachmentPart({ uploader: req.user.id, recipient: other.id, id, part, data: req.body, staleBefore: expiry, box })
+      if (stored === 'refused') throw noUpload()
+      if (stored === 'conflict') throw new HttpError(409, 'That piece of the file was already uploaded with another size.')
       res.json({ ok: true })
     },
   )
 
-  /** One piece of a file in a conversation you can see: raw bytes (the browser puts the pieces together). */
+  /**
+   * Throw away your own upload that wasn't sent (the file was removed, or sending it failed for good), so
+   * its space is free at once. No chatPartner check: it only ever touches your own unsent upload, which you
+   * may want gone even if one of you has blocked the other since.
+   */
+  chats.delete('/:userId/attachments/:attachmentId', async (req, res) => {
+    const otherId = readUserId(req.params.userId)
+    const id = readMessageId(req.params.attachmentId)
+    if (!(await repo.discardUpload(req.user.id, otherId, id))) throw new HttpError(404, "That upload doesn't exist, or it was already sent.")
+    res.json({ ok: true })
+  })
+
+  /**
+   * One piece of a file in a conversation you can see: raw bytes (the browser puts the pieces together).
+   * 409 if it fails verification: the piece was changed or isn't this file's (or position's), or the message
+   * holding the file isn't the one it was sent with. 404 if it isn't a file of this conversation's.
+   */
   chats.get('/:userId/attachments/:attachmentId/parts/:part', async (req, res) => {
     const other = await chatPartner(req)
     const id = readMessageId(req.params.attachmentId)
     const part = Number(req.params.part)
     if (!Number.isSafeInteger(part) || part < 0 || part > 100) throw new HttpError(400, 'Invalid piece.')
-    const data = await repo.readAttachmentPart(req.user.id, other.id, id, part)
-    if (!data) throw new HttpError(404, 'That file is not available.')
+    const piece = await repo.readAttachmentPart(req.user.id, other.id, id, part, await messageBox())
+    if (!piece) throw new HttpError(404, 'That file is not available.')
+    if (piece.unverified) throw new HttpError(409, "This file couldn't be verified.")
     res.set('Content-Type', 'application/octet-stream')
     res.set('Content-Disposition', 'attachment')
-    res.send(data)
+    res.send(piece.data)
   })
 
   const readMessageId = (value) => {
@@ -873,9 +1110,10 @@ export function createApp({
     const other = await chatPartner(req)
     const id = readMessageId(req.params.messageId)
     const body = readMessageBody(req.body?.body)
+    const box = await messageBox()
     await countAttempt(res, `chat-edit:${req.user.id}`, limit.chatEdit, now())
     const t = now()
-    const outcome = await repo.editMessage(req.user.id, other.id, id, body, new Date(t).toISOString(), new Date(t - EDIT_WINDOW_MS).toISOString())
+    const outcome = await repo.editMessage(req.user.id, other.id, id, body, new Date(t).toISOString(), new Date(t - EDIT_WINDOW_MS).toISOString(), box)
     if (outcome.result === 'ok') return res.json({ message: outcome.message })
     if (outcome.result === 'missing') throw new HttpError(404, "That message isn't yours to edit, or it no longer exists.")
     if (outcome.result === 'deleted') throw new HttpError(409, 'That message was deleted.')

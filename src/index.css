@@ -1,4 +1,7 @@
-/* ---------- Tokens ---------- */
+/* ---------- Tokens ----------
+   Light below. Dark replaces them when the device is set to dark, unless Light was chosen in this browser
+   (data-theme="light" on <html>), and always when Dark was chosen (data-theme="dark"). Automatic, the
+   default, sets no attribute. See src/theme.js. Other stylesheets use these tokens only, so they follow. */
 :root {
   color-scheme: light;
   --bg: #f4f4f1;
@@ -9,7 +12,7 @@
   --border-strong: rgba(11, 11, 11, 0.2);
   --text: #0b0b0b;
   --text-2: #52514e;
-  --muted: #6b6a65;
+  --muted: #696863; /* at least 4.5:1 on --surface-hover too (a hovered or open conversation) */
   --accent: #256abf;
   --accent-hover: #1c5cab;
   --accent-text: #1c5cab;
@@ -40,7 +43,8 @@
   --c-red: #e34948;
 }
 
-@media (prefers-color-scheme: dark) {
+/* Screen only: printing always uses the light tokens (dark text on white paper). */
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     color-scheme: dark;
     --bg: #0d0d0d;
@@ -56,9 +60,9 @@
     --accent-hover: #2a78d6;
     --accent-text: #86b6ef;
     --accent-ring: rgba(134, 182, 239, 0.4);
-    --danger: #e66767;
+    --danger: #e86c6c; /* at least 4.5:1 on --danger-soft ("1 request waiting") */
     --danger-bg: #c53030;
-    --danger-soft: rgba(230, 103, 103, 0.14);
+    --danger-soft: rgba(232, 108, 108, 0.14);
     --warn-ink: #fab219;
     --warn-soft: rgba(250, 178, 25, 0.1);
     --warn-border: rgba(250, 178, 25, 0.4);
@@ -78,6 +82,7 @@
   }
 }
 
+@media screen {
 :root[data-theme='dark'] {
   color-scheme: dark;
   --bg: #0d0d0d;
@@ -93,9 +98,9 @@
   --accent-hover: #2a78d6;
   --accent-text: #86b6ef;
   --accent-ring: rgba(134, 182, 239, 0.4);
-  --danger: #e66767;
+  --danger: #e86c6c;
   --danger-bg: #c53030;
-  --danger-soft: rgba(230, 103, 103, 0.14);
+  --danger-soft: rgba(232, 108, 108, 0.14);
   --warn-ink: #fab219;
   --warn-soft: rgba(250, 178, 25, 0.1);
   --warn-border: rgba(250, 178, 25, 0.4);
@@ -113,12 +118,24 @@
   --c-violet: #9085e9;
   --c-red: #e66767;
 }
+}
 
 /* ---------- Base ---------- */
+/* The browser's default placeholder grey is too faint on dark inputs. */
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
 *,
 *::before,
 *::after {
   box-sizing: border-box;
+}
+/* Set for an instant while the theme changes (src/theme.js), so every colour switches together. */
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
 }
 html {
   -webkit-text-size-adjust: 100%;
@@ -302,6 +319,20 @@ code {
   font-weight: 650;
   font-size: 13px;
   flex: none;
+}
+/* A photo fills its circle (object-fit above); the background shows while it loads. */
+img.avatar {
+  display: block;
+}
+/* "Software Engineer at Acme · IIT Delhi" under someone's name: one muted line. */
+.headline {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* ---------- Buttons & inputs ---------- */
 .btn {
@@ -1404,6 +1435,11 @@ button.chip:hover {
   top: auto;
   bottom: calc(100% + 6px);
 }
+/* Lined up with the button's left edge instead of its right, when there isn't room to its left. */
+.popover-menu.start {
+  right: auto;
+  left: 0;
+}
 .btn.btn-icon-sm {
   width: 28px;
   height: 28px;
@@ -1666,6 +1702,10 @@ button.chip:hover {
   font-size: 22px;
   overflow-wrap: anywhere;
 }
+/* Also used under the name in the Profile overview (Profile.jsx): the same line in both places. */
+.profile-headline {
+  font-size: 14px;
+}
 .profile-sub {
   display: flex;
   flex-wrap: wrap;
@@ -1800,6 +1840,116 @@ button.chip:hover {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+.avatar-xl {
+  width: 96px;
+  height: 96px;
+  font-size: 38px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  color: var(--accent-text);
+}
+.photo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+}
+.photo-side {
+  display: grid;
+  gap: 10px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+/* Company, role and college side by side where they fit, one under another on a phone. */
+.details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 12px;
+}
+
+/* ---------- Theme: Light, Dark or Automatic (account menu and Account page) ---------- */
+/* Three radio buttons drawn as one segmented control. Each radio covers its face, see-through, so it
+   takes the clicks itself; the face after it shows whether it's chosen and when it has keyboard focus. */
+.theme-choice {
+  display: inline-flex;
+  justify-self: start;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+.theme-option {
+  position: relative;
+  display: flex;
+}
+.theme-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.theme-face {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--text-2);
+  font-weight: 550;
+  white-space: nowrap;
+}
+.theme-face > svg {
+  flex: none;
+}
+.theme-option:hover .theme-face {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.theme-input:checked + .theme-face {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  box-shadow: inset 0 0 0 1.5px var(--accent-text); /* opaque, so the chosen option stands out (3:1 or more) */
+  color: var(--accent-text);
+}
+/* Windows High Contrast drops colours and shadows: mark the chosen option with the system highlight. */
+@media (forced-colors: active) {
+  .theme-input:checked + .theme-face {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+.theme-input:focus-visible + .theme-face {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 1px;
+}
+/* Icons only, in the account menu: each radio is named, and the tooltip says which is which. */
+.theme-choice.compact .theme-face {
+  width: 34px;
+  height: 30px;
+  padding: 0;
+}
+.theme-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  padding: 0 3px 0 10px;
+}
+.theme-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.theme-row-label > svg {
+  flex: none;
+  color: var(--text-2);
+}
 
 /* ---------- Admin ---------- */
 .switch-row {
@@ -1876,6 +2026,19 @@ button.chip:hover {
 }
 .user-table .cell-role {
   min-width: 180px;
+}
+.user-person {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.user-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.user-headline {
+  font-size: 12px;
 }
 .user-name {
   font-weight: 600;

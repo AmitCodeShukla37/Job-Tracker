@@ -1,0 +1,41 @@
+/* Online status: a green dot on avatars, and "Online" / "Last seen ..." text. */
+.presence-avatar {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.presence-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--c-green);
+}
+.presence-avatar.large .presence-dot {
+  right: 3px;
+  bottom: 3px;
+  width: 16px;
+  height: 16px;
+  border-width: 3px;
+}
+.presence-dot.inline {
+  position: static;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border: 0;
+  vertical-align: 1px;
+}
+.presence-text {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.presence-text.is-online {
+  color: var(--ok-ink);
+  font-weight: 600;
+}

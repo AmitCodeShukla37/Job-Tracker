@@ -5,6 +5,7 @@ import { JobList } from './JobList.jsx'
 import { LiveMessage } from './LiveMessage.jsx'
 import { MoreMenu, ProfileHeader, displayName, plural } from './Person.jsx'
 import { Pipeline } from './Pipeline.jsx'
+import { AvatarWithPresence, PresenceText } from './Presence.jsx'
 import Profile from './Profile.jsx'
 import { Tabs } from './Tabs.jsx'
 import { at } from './Username.jsx'
@@ -41,12 +42,13 @@ const VIEW_TABS = [
 /**
  * What each successful action proves about how you stand with them, shown at once rather than left
  * to the reload after it: that reload can fail (e.g. 429), and their applications must not stay on
- * screen after you unfollow or block them. The reload then brings the exact counts.
+ * screen after you unfollow or block them, nor their online status after you block them (it is never
+ * shown across a block). The reload then brings the exact counts.
  */
 const PROVEN = {
   unfollow: { following: 'no', canView: false },
   cancel: { following: 'no', canView: false },
-  block: { blocked: true, following: 'no', followsYou: false, requestedYou: false, canView: false },
+  block: { blocked: true, following: 'no', followsYou: false, requestedYou: false, canView: false, presence: null },
   accept: { requestedYou: false, followsYou: true },
   decline: { requestedYou: false },
   unblock: { blocked: false },
@@ -56,7 +58,7 @@ const PROVEN = {
  * Someone's profile, by userId: their username can change while it is open, so the latest one from
  * the server is shown. The header is always there; their applications only once they let you follow
  * them. A profile that doesn't exist for you (or whose owner blocked you) just "doesn't exist".
- *  person: what was known when it was opened ({ userId, username?, name? })
+ *  person: what was known when it was opened ({ userId, username?, name?, avatarVersion?, company?, jobTitle?, college? })
  *  onChanged: following or blocking changed (reload the People lists)
  */
 export function PersonPage({ person, api, onBack, onChanged, onMessage }) {
@@ -222,8 +224,10 @@ export function PersonPage({ person, api, onBack, onChanged, onMessage }) {
     <div className="stack">
       <ProfileHeader
         person={shown}
+        avatar={<AvatarWithPresence person={shown} presence={profile?.presence} large />}
         badges={
           <>
+            <PresenceText presence={profile?.presence} />
             {profile?.followsYou && <span className="tag">Follows you</span>}
             {profile?.canView && !profile.isYou && (
               <span className="tag tag-accent">

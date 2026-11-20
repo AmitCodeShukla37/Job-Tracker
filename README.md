@@ -1,4 +1,4 @@
-# Referwise
+# ReferBuddy
 
 Track your job applications and referrals, together with the people you follow. Everyone has a private dashboard and profile. People find each other by username and can follow one another, Instagram-style: once you accept someone's follow request, they can see your applications, read-only. The site owner manages accounts in Admin mode. Runs on your own computer, or online for free with **Vercel + Turso** (hosted SQLite).
 
@@ -10,8 +10,10 @@ Track your job applications and referrals, together with the people you follow. 
 - **Statuses you control.** The defaults are *Directly applied, Asked for referral, Got referral, Nobody gave referral, Applied with referral, Accepted for OA, Rejected*. Add, rename, recolour, reorder or delete them.
 - **Referrals**: record who referred you and their LinkedIn profile, shown in a "Referred by" column.
 - **Your profile**: your details, your progress (applications over time, by status), your referral contacts, the companies you've applied to, your previous applications, and how many people you follow and who follow you.
-- **People** (see below): search by name or username, follow, see followers and following, and block.
-- **Messages**: chat with anyone you follow or who follows you.
+- **People** (see below): search by name, username, company or college, follow, see followers and following, and block.
+- **Profile details and photo**: add your company, role and college, and a photo if you like.
+- **Messages**: chat with anyone you follow or who follows you, and see whether they're **online**. Messages and files are stored encrypted.
+- **Light or dark**: choose Light, Dark or Automatic (follows your device) in the account menu or Account → Appearance. The choice is saved in this browser.
 - **Admin mode** for the site owner: add and delete users, reset passwords, open or close sign-ups.
 - **Backup**: export JSON or CSV, import or merge a JSON backup.
 
@@ -22,7 +24,7 @@ Track your job applications and referrals, together with the people you follow. 
   - A username is 3–20 characters: lowercase letters, numbers, `_` and `.`, starting with a letter.
   - You can change it **at most 5 times in any 12 months**; choosing your first one doesn't count. The database itself enforces the limit.
   - A username you give up becomes free for others.
-- **Search** anyone by name or username and open their profile. Before they accept you, a profile shows only their name, username and follower counts; their applications, job links and referral contacts stay **hidden**.
+- **Search** anyone by name, username, company or college and open their profile. Before they accept you, a profile shows only their name, username, details (company, role, college, photo) and follower counts; their applications, job links and referral contacts stay **hidden**.
 - **Follow** sends a request. Once they **accept**, their profile unlocks: their applications, job links and referral contacts, read-only.
   - It works one way at a time. If Alice follows Bob and Bob accepts, Alice sees Bob's applications. Bob sees Alice's only after he follows her and she accepts.
   - Nobody can add, edit or delete anything on a page they follow, and **notes always stay private**.
@@ -47,7 +49,21 @@ Track your job applications and referrals, together with the people you follow. 
 - **Clear chat** (the conversation's **⋯** menu) empties it for you only; the other person keeps their copy.
 - Edits and deletions reach the other person's open conversation within a few seconds, like new messages.
 - If neither of you follows the other any more, the conversation stays readable but nobody can send until one of you follows again. Blocking hides it from both of you. Deleting an account deletes its messages.
-- Only the two of you can read a conversation; the admin can't.
+- Only the two of you can read a conversation in the app; the admin can't. Every message and file is stored encrypted and sealed (see [Security](#security)). One that was changed, made up or moved around in the database shows as *This message couldn't be verified* instead of its text, and such a file isn't handed out.
+
+## Online status
+
+- Next to people you're connected with (either of you follows the other, request accepted) you see **Online** while they're using ReferBuddy, otherwise when they were **last seen**. Online means active in the last 2 minutes; the server notes your activity at most once a minute.
+- It's shown in your Followers and Following lists, on their profile, in Messages and in the open conversation.
+- **It's mutual and you choose**: *Show when I'm online* in your account (on to begin with). Turn it off and nobody sees yours, and you don't see anyone else's.
+- Never shown to people you aren't connected with, to someone who has only asked to follow you, or between people where either has blocked the other.
+
+## Profile details and photo
+
+- Add your **company**, **role** and **college** (each optional, up to 100 characters) and a **photo** from your account: choose a JPG, PNG or WebP of up to 5 MB, and your browser cuts it to a 256×256 square (keeping nothing else from the file) before it's uploaded; the server stores at most 512 KB. Remove any of them whenever you like.
+- Like your name and username, they're visible to everyone signed in, except people you've blocked, and they show wherever you appear: profile, search results, follow lists, Messages and the Admin list.
+- Search also finds people by company or college.
+- The server checks that a photo's first bytes really are the image type it claims, and only signed-in people can load photos.
 
 ## Admin mode
 
@@ -72,7 +88,7 @@ For everyday use, run `npm run build` once (and after each update), then `npm st
 
 `set-password` also creates `.env` with the password **pepper** the first time. Run it again any time to change the admin password, or give a different email to move the admin login to it (it never creates a second admin). You choose your name and username in the browser when you first sign in.
 
-**Back up** `data/job-tracker.db` (everyone's data and password hashes) and `.env` (the pepper), keeping the two in separate places. Git ignores both. Every password depends on the pepper, so keep it safe: the app refuses to run with a different one rather than lock everyone out.
+**Back up** `data/job-tracker.db` (everyone's data and password hashes) and `.env` (the pepper), keeping the two in separate places. Git ignores both. Every password depends on the pepper, and so does every stored message and file (they're encrypted with a key made from it), so keep it safe: **without it the messages can't be read by anyone, ever**. The app refuses to run with a different pepper rather than lock everyone out.
 
 ## Put it online for free (Vercel + Turso)
 
@@ -80,7 +96,7 @@ For everyday use, run `npm run build` once (and after each update), then `npm st
 2. **Create the Vercel project.** At [vercel.com](https://vercel.com), sign up with GitHub (the Hobby plan is free), choose **Add New… → Project**, import this repository (**Job-Tracker** on GitHub) and click **Deploy**.
 3. **Connect the database.** In the project's **Storage** tab, create a **Turso** database (free plan) and connect it to the project. Leave "Create database branch" unticked and the prefix empty.
 4. **Add two secrets.** On your computer, run `npm run pepper` twice. In Vercel, go to **Settings → Environment Variables** and add:
-   - `JOB_TRACKER_PEPPER` set to the first value. Also save it in your password manager.
+   - `JOB_TRACKER_PEPPER` set to the first value. Also save it in your password manager: passwords and stored messages depend on it.
    - `JOB_TRACKER_SETUP_TOKEN` set to the second value.
 5. **Redeploy.** In **Deployments**, open the **⋯** menu on the latest one and choose **Redeploy**.
 6. **Create your admin login.** Open `https://<your-project>.vercel.app/#setup=<the setup token>` once and choose your name, username, email and password. The token stays in your browser (the part after `#` is never sent to the server's logs), and the page clears it from the address bar. The link stops working once an admin exists.
@@ -105,12 +121,27 @@ If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIV
   - **Pepper**: a 256-bit secret used as Argon2's secret key input, kept only in `.env` or the Vercel settings, never in the database.
   - The database stores only a keyed fingerprint of the pepper, so tools refuse to work with a different one.
   - Passwords are Unicode-normalised (NFKC), and common passwords are refused.
+- **Messages and files are encrypted at rest** with AES-256-GCM, under a key derived from the pepper (HKDF-SHA256), so the key never goes in the database either.
+  - **What it protects against**: someone who can read *and change* the database but doesn't have the pepper (a leaked database token, a copied or edited `data/` folder or backup), even with an ordinary account of their own.
+    - **They can't read what people wrote or sent** from the database itself: every message's text and every file's bytes are stored encrypted.
+    - **They can't pass off a change as genuine.** Each message is sealed together with its own row, its sender and recipient, its time and its file (a file's empty caption too). Each 1 MB piece of a file is sealed together with that file, its sender and recipient, and its place in the file. So a message or piece that was changed, made up, swapped with another, copied into a new row, or moved to another conversation, time, file or place fails its check: the message shows as *This message couldn't be verified*, with no text and no file, and the file isn't handed out. Text or bytes stored unencrypted count for nothing, except old ones while the upgrade below is running.
+    - **They can't get the server to decrypt someone else's file**: a file only comes out through the message, and so the conversation, it was sent with.
+  - **Its limits**:
+    - It isn't end-to-end encryption: the server holds the key while it runs, so whoever runs the server (or has both the database and the pepper) can read messages.
+    - It protects what is stored, not the accounts: someone who can change the database can still change an account (for example give themselves a session as someone else) and then read and send that person's messages through the app, as that person could.
+    - Going back isn't detected, since that would need something kept outside the database: an older genuine copy put back (from an old backup, or a message as it was before an edit) still verifies. Likewise, a database in which nothing is encrypted (a new one before its first message, or one whose encrypted messages and files were all deleted or marked unencrypted) can't be told apart from one from before encryption: whatever is in it then is taken for old messages, upgraded and sealed. Nor is deleting detected: someone who can change the database can still delete messages or files, or make them look deleted.
+    - Not everything is encrypted or sealed: who talks to whom and when, when messages were read or edited, file names, types and sizes, profile details and photos. So, for example, a file could be renamed, or cut short at a 1 MB boundary.
+    - **Losing the pepper loses the stored messages and files too**, not only the passwords.
+  - **Messages from before encryption existed** are encrypted and sealed in place when this version first starts (only with the pepper the database knows: until the admin has signed in with it, messages wait). They had no protection until then, so they're vouched for as they were at that moment; from then on, unencrypted text or bytes are refused everywhere. The database records where the upgrade started in a note sealed with its own key from the pepper, so deleting or changing that note can't get the app to accept or seal a forgery. On your computer the database file is then compacted, so nothing stored or deleted before is left readable in it. Backups made before then, and the hosted database's own history (Turso keeps point-in-time copies for a while), still hold those older messages unencrypted until they're deleted or expire.
+  - Don't go back to an older version of the app after upgrading: it can't read encrypted messages, and what it writes counts as unverified (as do messages sent through the old version while a deploy is switching over).
+  - Without the pepper, messages can't be read or sent: the server answers with a clear error instead, as it does for sign-ins.
 - **Accounts are isolated**: every query is scoped to the signed-in user, so even identical job IDs can't touch someone else's data.
 - **Following and blocking**:
   - Access to someone's applications is checked against the database on every request, so unfollowing, removing a follower or blocking takes effect immediately.
   - Followers never see your notes or your status history, and nobody else ever sees your email.
   - Whether two people may message each other is checked in the same database statement that stores the message (or the edit).
-  - Chat files are only ever sent to the two people in the conversation, and only while they can see the message; a file's first bytes must match its type (PDF or PNG/JPG/GIF/WebP; no SVG or anything that could run code).
+  - Chat files are only ever sent to the two people in the conversation, and only while they can see the message; a file's first bytes must match its type (PDF or PNG/JPG/GIF/WebP; no SVG or anything that could run code). Profile photos get the same check (JPG, PNG or WebP only).
+  - Online status is only shared between connected people who both share theirs, never across a block.
 - **Usernames**:
   - Unique (enforced by the database).
   - Availability checks first go through a **Bloom filter**, so most "is this free?" questions need only a tiny version read instead of a username lookup. A "maybe taken" answer is always confirmed by the database, so the filter can't wrongly refuse or allow a name.
@@ -118,7 +149,7 @@ If Vercel hides the pepper (variables marked *Sensitive* come down as `[SENSITIV
 - **Sign-in**:
   - A wrong password and an unknown email get the same answer in the same time.
   - Sign-ins are limited to 5 per address per 15 minutes (a successful sign-in doesn't wipe earlier failed guesses), and new accounts to 5 per address per hour, counted in the database so the limits hold on Vercel too.
-  - Searches, profile views, follow requests, messages and username checks are rate-limited too.
+  - Searches, profile views, follow requests, messages and username checks are rate-limited too, and so are profile photos and looking at the conversation of someone you've never messaged and aren't connected to, so nobody can collect everyone's photo and details by trying every account in turn.
   - Temporary passwords must be changed at the first sign-in.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie scoped to `/api` (`Secure` online), stored only as a SHA-256 hash. It expires after 14 days. Changing your password signs out your other sessions.
 - **Requests**:
@@ -134,7 +165,7 @@ Put these in `.env` on your computer, or in the Vercel project settings online.
 
 | Variable | Where | Meaning |
 |---|---|---|
-| `JOB_TRACKER_PEPPER` | both | Password pepper (base64, 32+ bytes; `npm run pepper` makes one). Secret. |
+| `JOB_TRACKER_PEPPER` | both | Password pepper (base64, 32+ bytes; `npm run pepper` makes one), also the source of the message encryption key. Secret; losing it loses passwords and stored messages. |
 | `JOB_TRACKER_SETUP_TOKEN` | optional | Enables the one-time `#setup=` link for creating the first admin (16+ characters). |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | Vercel | Set by the Turso integration. If they're in `.env` on your computer, the local server uses Turso too. |
 | `PORT` | computer | Defaults to 3000 for `npm start` and 5173 for `npm run dev`. |
@@ -157,8 +188,9 @@ api/index.js       the Vercel Function (serves /api/* online)
 vercel.json        Vercel build, routing and security headers
 server/
   index.js         runs it on your computer (Vite middleware in dev, dist/ in production)
-  app.js           API: accounts, sessions, data, people (search, profiles, follows, blocks), admin; security headers and guards
+  app.js           API: accounts, sessions, data, people (search, profiles, photos, follows, blocks), messages, online status, admin; security headers and guards
   db.js            SQLite (libSQL) schema, migrations and every query (all scoped by user)
+  crypto.js        encryption at rest for messages and files (AES-256-GCM, key from the pepper)
   bloom.js         the Bloom filter in front of username lookups
   password.js      Argon2id hashing with salt + pepper; temporary passwords
   set-password.js  "npm run set-password" / "set-password:vercel" (the admin login)

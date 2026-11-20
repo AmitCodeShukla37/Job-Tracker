@@ -3,7 +3,7 @@ import { formatDateTime, relativeTime } from '../lib/format.js'
 import { Icon } from './Icon.jsx'
 import { LiveMessage } from './LiveMessage.jsx'
 import { PasswordInput } from './Password.jsx'
-import { formatDay } from './Person.jsx'
+import { Avatar, Headline, formatDay } from './Person.jsx'
 import { at } from './Username.jsx'
 
 const asList = (value) => (Array.isArray(value) ? value : [])
@@ -166,15 +166,21 @@ function UserRow({ user: u, isMe, busy, onReset, onDelete }) {
   return (
     <tr>
       <td className="cell-role">
-        <div className="user-name">{u.name || <span className="muted">No name yet</span>}</div>
-        <div className="user-handle">{u.username ? at(u.username) : <em className="muted">Username not chosen yet</em>}</div>
-        <div className="user-email">{u.email}</div>
-        {(isMe || u.mustChangePassword) && (
-          <div className="user-tags">
-            {isMe && <span className="tag">You</span>}
-            {u.mustChangePassword && <span className="tag">Temporary password</span>}
+        <div className="user-person">
+          <Avatar person={u} />
+          <div className="user-text">
+            <div className="user-name">{u.name || <span className="muted">No name yet</span>}</div>
+            <div className="user-handle">{u.username ? at(u.username) : <em className="muted">Username not chosen yet</em>}</div>
+            <Headline person={u} className="user-headline" />
+            <div className="user-email">{u.email}</div>
+            {(isMe || u.mustChangePassword) && (
+              <div className="user-tags">
+                {isMe && <span className="tag">You</span>}
+                {u.mustChangePassword && <span className="tag">Temporary password</span>}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </td>
       <td className="cell-meta" data-label="Role">
         {u.role === 'admin' ? <span className="tag tag-accent">Admin</span> : 'User'}

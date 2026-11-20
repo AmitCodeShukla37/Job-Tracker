@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { formatDateTime, relativeTime } from '../lib/format.js'
 import { Icon } from './Icon.jsx'
 import { LiveMessage } from './LiveMessage.jsx'
-import { Avatar, displayName, formatDay } from './Person.jsx'
+import { Avatar, Headline, displayName, formatDay } from './Person.jsx'
+import { AvatarWithPresence, presencesArrived } from './Presence.jsx'
 import { Tabs } from './Tabs.jsx'
 import { at } from './Username.jsx'
 
@@ -24,7 +25,8 @@ export const PEOPLE_TABS = [
  * onNeedsUsername: called when the server wants a username chosen first (403 needsUsername).
  */
 export function usePeople(api, onNeedsUsername) {
-  const [lists, setLists] = useState(null) // each: [{ userId, username, name, since }]
+  // each: [{ userId, username, name, since, avatarVersion, company, jobTitle, college, presence }]
+  const [lists, setLists] = useState(null)
   const [error, setError] = useState('')
   const latest = useRef(0)
   const needsUsername = useRef(onNeedsUsername)
@@ -38,6 +40,8 @@ export function usePeople(api, onNeedsUsername) {
       if (request !== latest.current) return // a newer reload is on its way
       const next = {}
       for (const { id } of PEOPLE_TABS) next[id] = asList(data?.[id])
+      // Online status ages from now, even for tabs drawn later (see presencesArrived).
+      presencesArrived(PEOPLE_TABS.flatMap(({ id }) => next[id]))
       setLists(next)
       setError('')
     } catch (err) {
@@ -80,7 +84,7 @@ function relation(p, known) {
 }
 
 /**
- * Find people by name or @username; picking one opens their profile. query / onQuery: kept by the caller.
+ * Find people by name, @username, company or college; picking one opens their profile. query / onQuery: kept by the caller.
  * known: { followingIds, requestedIds, blockedIds } from your lists (null until they load), for the tags.
  */
 function PeopleSearch({ api, query, onQuery, onOpenPerson, known }) {
@@ -131,7 +135,7 @@ function PeopleSearch({ api, query, onQuery, onOpenPerson, known }) {
           type="search"
           value={query}
           onChange={(e) => onQuery(e.target.value)}
-          placeholder="Name or @username"
+          placeholder="Name or @username, company or college"
           aria-describedby={ids.status}
           autoComplete="off"
           spellCheck={false}
@@ -146,9 +150,12 @@ function PeopleSearch({ api, query, onQuery, onOpenPerson, known }) {
             <li key={p.userId}>
               <button type="button" className="person-result" onClick={() => onOpenPerson(p)}>
                 <Avatar person={p} />
-                <span className="person-title">
-                  <span className="person-name">{displayName(p)}</span>
-                  {p.name && <span className="muted">{at(p.username)}</span>}
+                <span className="person-main">
+                  <span className="person-title">
+                    <span className="person-name">{displayName(p)}</span>
+                    {p.name && <span className="muted">{at(p.username)}</span>}
+                  </span>
+                  <Headline person={p} />
                 </span>
                 {relation(p, known) && <span className="tag">{relation(p, known)}</span>}
               </button>
@@ -170,17 +177,21 @@ function When({ iso, prefix, relative = false }) {
   )
 }
 
-/** Avatar, name, @username and since when (together they open the profile), with buttons on the right. */
+/**
+ * Avatar (with a dot while they're online), name, @username, headline and since when (together they open
+ * the profile), with buttons on the right.
+ */
 function PersonRow({ person, when, onOpen, children }) {
   return (
     <li className="person-row">
       <button type="button" className="person-open" onClick={() => onOpen(person)}>
-        <Avatar person={person} />
+        <AvatarWithPresence person={person} presence={person.presence} />
         <span className="person-main">
           <span className="person-title">
             <span className="person-name">{displayName(person)}</span>
             {person.name && <span className="muted">{at(person.username)}</span>}
           </span>
+          <Headline person={person} />
           {when}
         </span>
       </button>

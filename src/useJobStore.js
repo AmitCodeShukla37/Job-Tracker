@@ -3,7 +3,7 @@ import { createJob, editJob, withStatus } from './lib/jobs.js'
 
 function describeError(err) {
   if (err?.status === 401) return '' // the sign-in screen explains it
-  if (err?.status === 0) return "Can't reach the Referwise server. Is it still running? Unsaved changes were not kept."
+  if (err?.status === 0) return "Can't reach the ReferBuddy server. Is it still running? Unsaved changes were not kept."
   return `Couldn't save: ${err?.message || err}`
 }
 

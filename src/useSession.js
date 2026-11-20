@@ -11,9 +11,13 @@ const siteInfo = (s) => ({
   webSetup: Boolean(s.webSetup),
 })
 
+/** Company, role and college as the server last saved them ('' when not given). */
+const detailsFrom = (d) => ({ company: String(d?.company ?? ''), jobTitle: String(d?.jobTitle ?? ''), college: String(d?.college ?? '') })
+
 /**
  * The signed-in person, with `hosted` copied in (the Data panel reads user.hosted). name and
- * username are '' until chosen.
+ * username are '' until chosen; avatarVersion is 0 without a photo. showPresence is copied only when
+ * the server sends it (the Account page offers the online-status switch once it is there).
  */
 const userFrom = (s) => ({
   id: s.user.id,
@@ -24,6 +28,9 @@ const userFrom = (s) => ({
   mustChangePassword: Boolean(s.user.mustChangePassword),
   createdAt: String(s.user.createdAt ?? ''), // "member since"
   hosted: Boolean(s.hosted),
+  ...detailsFrom(s.user),
+  avatarVersion: Math.max(0, Number(s.user.avatarVersion) || 0),
+  ...(typeof s.user.showPresence === 'boolean' && { showPresence: s.user.showPresence }),
 })
 
 /**
@@ -44,7 +51,8 @@ const fieldError = (err) =>
  * Who is signed in, and how this site lets people in.
  *  status: 'loading' | 'signedOut' | 'ready' | 'error'
  *  message (when error): why the session couldn't be read; retry() tries again
- *  user (when ready): { id, email, name, username, role: 'admin' | 'user', mustChangePassword, createdAt, hosted }
+ *  user (when ready): { id, email, name, username, role: 'admin' | 'user', mustChangePassword, createdAt, hosted,
+ *                       company, jobTitle, college, avatarVersion, showPresence? }
  *  hosted: running online; signupsOpen: anyone can create an account
  *  setupRequired: no admin account exists yet; webSetup: the private setup link can create one
  *  notice: a message for the sign-in screen
@@ -75,7 +83,7 @@ export function useSession() {
   /** Show what a session reply says: signed in (as whom) or signed out. */
   const apply = useCallback(
     (s, notice = '') => {
-      if (!s || typeof s !== 'object') throw new Error('The Referwise server sent an empty reply.')
+      if (!s || typeof s !== 'object') throw new Error('The ReferBuddy server sent an empty reply.')
       if (!s.authenticated || !s.user) return toSignedOut(s, notice)
       const user = userFrom(s)
       if (clients.current?.userId !== user.id) {
@@ -240,6 +248,38 @@ export function useSession() {
     return saved
   }, [])
 
+  /** Show or hide your online status (from the people you're connected to). Resolves to the saved choice. */
+  const changePresence = useCallback(async (show) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/presence', { method: 'POST', body: { show } })
+    const saved = res?.showPresence !== false
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, showPresence: saved } } : cur))
+    return saved
+  }, [])
+
+  /**
+   * Saves { company, jobTitle, college } (each may be ''). Resolves to what the server stored (cleaned up).
+   * Rejects with the server's error; a 400 about one of them says which in err.data.field.
+   */
+  const changeDetails = useCallback(async (details) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const saved = detailsFrom(await api('/api/account/profile', { method: 'POST', body: details }))
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, ...saved } } : cur))
+    return saved
+  }, [])
+
+  /** Saves a new photo ({ type, data: base64 }), or removes it (null). Resolves to the new avatarVersion. */
+  const changePhoto = useCallback(async (photo) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/avatar', photo ? { method: 'PUT', body: photo } : { method: 'DELETE' })
+    const avatarVersion = Math.max(0, Number(res?.avatarVersion) || 0)
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, avatarVersion } } : cur))
+    return avatarVersion
+  }, [])
+
   /**
    * Resolves to { username, changesLeft, nextChangeAt }. Rejects with the server's error: a 409
    * carries { field: 'username', suggestions } in err.data, a 429 (no changes left) { nextChangeAt }.
@@ -280,6 +320,9 @@ export function useSession() {
     changePassword,
     changeName,
     changeUsername,
+    changePresence,
+    changeDetails,
+    changePhoto,
     signOut,
     refresh,
     retry,

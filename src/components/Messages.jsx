@@ -17,7 +17,8 @@ import { cls } from '../lib/format.js'
 import { EmojiPicker } from './EmojiPicker.jsx'
 import { Icon } from './Icon.jsx'
 import { Modal } from './Modal.jsx'
-import { Avatar, MoreMenu, displayName, plural } from './Person.jsx'
+import { MoreMenu, displayName, plural } from './Person.jsx'
+import { AvatarWithPresence, PresenceText } from './Presence.jsx'
 import { at } from './Username.jsx'
 import './Messages.css'
 
@@ -91,12 +92,37 @@ function dayHeading(d) {
 
 const oneLine = (text) => text.replace(/\s+/g, ' ').trim()
 
-/** Puts fetched messages into the list: new ones added, changed ones (edited, deleted) replaced; in order. */
-function upsertMessages(list, incoming, clearedUpTo = 0) {
+// The server keeps every message's text and file encrypted, and refuses to pass on what fails its
+// integrity check (changed or moved in the database): the text then comes as '' with unverified: true,
+// and a piece of the file as a 409.
+const UNVERIFIED_MESSAGE = "This message couldn't be verified"
+const UNVERIFIED_FILE = "This file couldn't be verified."
+/** Why a file couldn't be fetched: { text, unverified }. */
+const fileProblem = (err) => (err?.status === 409 ? { text: UNVERIFIED_FILE, unverified: true } : { text: err.message, unverified: false })
+
+const NONE = new Set()
+
+/**
+ * Puts fetched messages into the list, in order: new ones added, changed ones (edited, deleted)
+ * replaced, unless the list already has that version or a newer one (replies can arrive out of order).
+ * Leaves out what was cleared and what you hid ("delete for me"). The same list if nothing changed.
+ */
+function upsertMessages(list, incoming, clearedUpTo = 0, hidden = NONE) {
   const byId = new Map(list.map((m) => [m.id, m]))
-  for (const m of incoming) byId.set(m.id, m)
-  return [...byId.values()].filter((m) => m.id > clearedUpTo).sort((a, b) => a.id - b.id)
+  let changed = false
+  for (const m of incoming) {
+    const old = byId.get(m.id)
+    if (old && old.version >= m.version) continue
+    byId.set(m.id, m)
+    changed = true
+  }
+  const kept = [...byId.values()].filter((m) => m.id > clearedUpTo && !hidden.has(m.id))
+  if (!changed && kept.length === list.length) return list
+  return kept.sort((a, b) => a.id - b.id)
 }
+
+/** What is left of the box's text once `sent` went out: what was typed after it, or all of it if it was changed. */
+const leftOver = (text, sent) => (text === sent ? '' : text.startsWith(sent) ? text.slice(sent.length).trimStart() : text)
 
 // ---------- files ----------
 // Files are fetched in pieces and put together in the browser, once per tab (kept as object URLs).
@@ -128,12 +154,13 @@ async function downloadAttachment(api, me, them, attachment) {
   link.remove()
 }
 
-/** Sends a file in pieces; returns its attachment id. onProgress(0..1). */
-async function uploadAttachment(api, them, file, type, onProgress) {
+/** Sends a file in pieces; returns its attachment id. onStart(id) as soon as the upload exists; onProgress(0..1). */
+async function uploadAttachment(api, them, file, type, { onStart, onProgress }) {
   const start = await api(`/api/chats/${encodeURIComponent(them)}/attachments`, {
     method: 'POST',
     body: { name: file.name, type, size: file.size },
   })
+  onStart(start.attachmentId)
   for (let i = 0; i < start.parts; i++) {
     const piece = file.slice(i * start.partSize, (i + 1) * start.partSize)
     await api(`/api/chats/${encodeURIComponent(them)}/attachments/${start.attachmentId}/parts/${i}`, { method: 'PUT', raw: piece })
@@ -150,8 +177,22 @@ async function uploadAttachment(api, them, file, type, onProgress) {
 export function MessagesPage({ api, me, chatWith, onChatWith, onOpenPerson, onUnread }) {
   const [chats, setChats] = useState(null) // [{ userId, username, name, canMessage, unread, last }]
   const [error, setError] = useState('')
+  const [usage, setUsage] = useState(null) // { used, quota }: bytes of your files counted against your space
+  const [filesOpen, setFilesOpen] = useState(false)
   const headingId = useId()
   const latest = useRef(0)
+
+  const loadUsage = useCallback(async () => {
+    try {
+      setUsage(readUsage(await api('/api/chats/files')))
+    } catch {
+      // keep what is shown; the next change tries again
+    }
+  }, [api])
+
+  useEffect(() => {
+    loadUsage()
+  }, [loadUsage])
 
   const loadChats = useCallback(async () => {
     const request = ++latest.current
@@ -205,6 +246,15 @@ export function MessagesPage({ api, me, chatWith, onChatWith, onOpenPerson, onUn
             ))}
           </ul>
         )}
+        {chats && (chats.length > 0 || usage?.used > 0) && (
+          <button type="button" className="chat-files-entry" onClick={() => setFilesOpen(true)}>
+            <Icon name="file" size={18} />
+            <span className="chat-files-entry-text">
+              <span className="chat-files-entry-title">Files you've sent</span>
+              {usage && <span className="muted">{usageText(usage)}</span>}
+            </span>
+          </button>
+        )}
       </div>
       <div className="chat-thread-pane">
         {chatWith ? (
@@ -217,6 +267,8 @@ export function MessagesPage({ api, me, chatWith, onChatWith, onOpenPerson, onUn
             onBack={() => onChatWith(null)}
             onOpenPerson={onOpenPerson}
             onActivity={loadChats}
+            onFilesChanged={loadUsage}
+            onManageFiles={() => setFilesOpen(true)}
           />
         ) : (
           <p className="chat-placeholder">
@@ -225,7 +277,138 @@ export function MessagesPage({ api, me, chatWith, onChatWith, onOpenPerson, onUn
           </p>
         )}
       </div>
+      {filesOpen && <SentFiles api={api} onClose={() => setFilesOpen(false)} onUsage={setUsage} onDeleted={loadChats} />}
     </section>
+  )
+}
+
+// ---------- your files ----------
+/** { used, quota } from a reply of GET /api/chats/files, or null if it doesn't have them. */
+function readUsage(res) {
+  const used = Number(res?.used)
+  const quota = Number(res?.quota)
+  return Number.isFinite(used) && used >= 0 && quota > 0 ? { used, quota } : null
+}
+
+const megabytes = (n) => (n > 0 ? formatBytes(n) : '0 MB')
+const usageText = ({ used, quota }) => `${megabytes(used)} of ${megabytes(quota)} used`
+/** Who a file went to, or '' when the server doesn't say (they blocked you). */
+const recipient = (f) => (f.to ? displayName(f.to) : '')
+
+/**
+ * Every file you've sent that still exists, newest first, to free up space: they count until you
+ * delete them for everyone, even in chats you cleared or messages you deleted just for yourself.
+ */
+function SentFiles({ api, onClose, onUsage, onDeleted }) {
+  const [list, setList] = useState(null) // { files, used, quota }
+  const [error, setError] = useState('')
+  const [deleting, setDeleting] = useState(null) // the attachment id being deleted
+
+  const load = useCallback(async () => {
+    setError('')
+    try {
+      const res = await api('/api/chats/files')
+      setList({ files: Array.isArray(res?.files) ? res.files : [], used: Number(res?.used) || 0, quota: Number(res?.quota) || 0 })
+      onUsage(readUsage(res))
+    } catch (err) {
+      setError(err.message)
+    }
+  }, [api, onUsage])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  async function remove(f) {
+    const to = recipient(f) || 'They'
+    if (!window.confirm(`Delete "${f.name}" for everyone? ${to} won't be able to open it any more, and the message it came with is deleted too.`)) return
+    setDeleting(f.attachmentId)
+    setError('')
+    try {
+      await api(`/api/chats/files/${encodeURIComponent(f.attachmentId)}`, { method: 'DELETE' })
+      const next = { ...list, files: list.files.filter((x) => x.attachmentId !== f.attachmentId), used: Math.max(0, list.used - (Number(f.size) || 0)) }
+      setList(next)
+      onUsage(readUsage(next))
+      onDeleted?.() // the conversation list may show that message
+    } catch (err) {
+      setError(err.message)
+      if (err.status === 404) load() // already gone: show what there is now
+    } finally {
+      setDeleting(null)
+    }
+  }
+
+  // Space taken by uploads that never became a message (they are freed within a day).
+  const unfinished = list ? list.used - list.files.reduce((n, f) => n + (Number(f.size) || 0), 0) : 0
+  return (
+    <Modal
+      title="Files you've sent"
+      className="chat-files"
+      onClose={onClose}
+      footer={
+        <button type="button" className="btn btn-primary" onClick={onClose}>
+          Close
+        </button>
+      }
+    >
+      {error && (
+        <div className="alert alert-error" role="alert">
+          {error}{' '}
+          {!list && (
+            <button type="button" className="link-btn" onClick={load}>
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+      {!list ? (
+        !error && (
+          <p className="muted" role="status">
+            Loading…
+          </p>
+        )
+      ) : (
+        <>
+          <div className="chat-usage">
+            <p>
+              <strong>{megabytes(list.used)}</strong> of {megabytes(list.quota)} used
+            </p>
+            <progress className="chat-usage-bar" value={Math.min(list.used, list.quota)} max={list.quota || 1} aria-label="Space used by your files" />
+            <p className="muted">
+              Files you send count against your space until you delete them for everyone, even after you clear the chat or delete the message just for
+              yourself.
+              {unfinished > 0 && ` ${formatBytes(unfinished)} is taken by uploads that didn't finish; it is freed within a day.`}
+            </p>
+          </div>
+          {list.files.length === 0 ? (
+            <p className="muted">You haven't sent any files.</p>
+          ) : (
+            <ul className="chat-files-list">
+              {list.files.map((f) => (
+                <li key={f.attachmentId} className="chat-files-item">
+                  <Icon name="file" size={20} />
+                  <span className="chat-files-text">
+                    <span className="chat-files-name">{f.name}</span>
+                    <span className="muted">
+                      {formatBytes(Number(f.size) || 0)} · to {recipient(f) || 'someone'} · {shortWhen(f.sentAt)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost-danger"
+                    onClick={() => remove(f)}
+                    disabled={deleting != null}
+                    aria-label={`Delete for everyone: ${f.name}`}
+                  >
+                    {deleting === f.attachmentId ? 'Deleting…' : 'Delete for everyone'}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </Modal>
   )
 }
 
@@ -234,8 +417,10 @@ function previewOf(last) {
   if (!last) return ''
   const you = last.fromMe ? 'You: ' : ''
   if (last.deleted) return last.fromMe ? 'You deleted a message' : 'Message deleted'
+  if (last.unverified) return `${you}Message couldn't be verified`
   if (last.file && !last.body) return `${you}${isImageType(last.file.type) ? '📷 Photo' : `📎 ${last.file.name}`}`
-  return `${you}${last.file ? '📎 ' : ''}${oneLine(last.body)}`
+  const text = oneLine(String(last.body ?? ''))
+  return text ? `${you}${last.file ? '📎 ' : ''}${text}` : ''
 }
 
 function ChatItem({ chat: c, current, onOpen }) {
@@ -248,7 +433,7 @@ function ChatItem({ chat: c, current, onOpen }) {
         aria-current={current ? 'true' : undefined}
         onClick={onOpen}
       >
-        <Avatar person={c} />
+        <AvatarWithPresence person={c} presence={c.presence} />
         <span className="chat-item-main">
           <span className="chat-item-top">
             <span className="chat-item-name">{displayName(c)}</span>
@@ -268,12 +453,24 @@ function ChatItem({ chat: c, current, onOpen }) {
   )
 }
 
-/** One conversation: older messages on request, changes polled, and the box to write (or edit) in. */
-function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivity }) {
-  const [person, setPerson] = useState(summary ? { userId, username: summary.username, name: summary.name } : null)
+// A poll fetches at most this many pages of changes in a row. A conversation further behind than that
+// (a tab that slept through a long chat) starts again from its newest messages.
+const CATCH_UP_PAGES = 5
+// What a conversation shows of the person it is with (photo, online status...), from their entry in the list.
+const PERSON_FIELDS = ['username', 'name', 'avatarVersion', 'company', 'jobTitle', 'college', 'presence']
+const pick = (from, keys) => Object.fromEntries(keys.filter((k) => from[k] !== undefined).map((k) => [k, from[k]]))
+const WAIT_TO_ATTACH = 'Wait until your message is sent, then attach the next file.'
+
+/**
+ * One conversation: older messages on request, changes polled, and the box to write (or edit) in.
+ * onFilesChanged(): your files may take up more or less space now. onManageFiles(): show your files.
+ */
+function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivity, onFilesChanged, onManageFiles }) {
+  // Who it is with, as the list knows them; each reply (every poll too) brings them fresh, online status included.
+  const [person, setPerson] = useState(() => summary && { userId, ...pick(summary, PERSON_FIELDS) })
   const [messages, setMessages] = useState(null) // oldest first
   const [canMessage, setCanMessage] = useState(Boolean(summary?.canMessage))
-  const [hasMore, setHasMore] = useState(false)
+  const [hasMore, setHasMoreState] = useState(false) // older messages still to load
   const [seenUpTo, setSeenUpTo] = useState(null) // the last of your messages they've read
   const [problem, setProblem] = useState(null) // { kind: 'missing' | 'blocked' | 'error', text }
   const [draft, setDraft] = useState('')
@@ -289,15 +486,29 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
   const logRef = useRef(null)
   const inputRef = useRef(null)
   const fileInputRef = useRef(null)
-  const stickToBottom = useRef(true) // follow new messages unless you scrolled up to read older ones
+  const atBottom = useRef(true) // is the log scrolled to its end? (kept up to date as you scroll)
+  const scrollDown = useRef(false) // go to the end at the next change: after loading, and after you send
+  const newestShown = useRef(0) // the newest message id shown so far, to tell new messages from changes
   const keepPosition = useRef(null) // after loading older messages: { height, top } to keep your place
   const version = useRef(0) // the latest change this conversation has seen
   const clearedUpTo = useRef(0)
-  const lastId = useRef(0)
+  const oldest = useRef(null) // the oldest message id fetched: "Show older messages" goes on from there
+  const olderLeft = useRef(false) // hasMore, for replies that arrive before the next render
+  const hidden = useRef(new Set()) // ids you hid ("delete for me"), here or elsewhere: never shown again
+  const failedUploads = useRef(new Set()) // your uploads that weren't sent and aren't thrown away yet
+  const quotaError = useRef('') // the "no space left for files" error, shown with "Manage your files"
+  const editingRef = useRef(null) // `editing`, for replies that arrive after it changed
   const polling = useRef(false)
   const inputId = useId()
-  lastId.current = messages?.length ? messages[messages.length - 1].id : 0
+  editingRef.current = editing
   const who = person ? displayName(person) : 'them'
+
+  const setHasMore = (value) => {
+    olderLeft.current = value
+    setHasMoreState(value)
+  }
+  /** The list with these messages put in, minus anything cleared or hidden. */
+  const merge = (list, incoming) => upsertMessages(list || [], incoming, clearedUpTo.current, hidden.current)
 
   useEffect(() => {
     const timer = setInterval(() => setTick((n) => n + 1), 30000)
@@ -306,6 +517,27 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
 
   // A chosen image's preview is a temporary URL: let it go when the file is removed or sent.
   useEffect(() => () => file?.previewUrl && URL.revokeObjectURL(file.previewUrl), [file])
+
+  /**
+   * Best effort: throws away your uploads that failed (or whose message was refused), so they stop
+   * counting against your space now instead of in a day. One that can't be reached yet is tried again
+   * before the next file goes, when you remove the file, and when you leave the conversation.
+   */
+  const discardUploads = useCallback(async () => {
+    const ids = [...failedUploads.current]
+    if (!ids.length) return
+    await Promise.all(
+      ids.map((id) =>
+        api(`/api/chats/${encodeURIComponent(userId)}/attachments/${id}`, { method: 'DELETE' }).then(
+          () => failedUploads.current.delete(id),
+          (err) => err.status === 404 && failedUploads.current.delete(id), // gone already (or sent after all)
+        ),
+      ),
+    )
+    onFilesChanged?.()
+  }, [api, userId, onFilesChanged])
+
+  useEffect(() => () => void discardUploads(), [discardUploads])
 
   const applyMeta = (res) => {
     if (res?.person) setPerson(res.person)
@@ -321,14 +553,23 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
       version.current = 0
       clearedUpTo.current = 0
       applyMeta(res)
-      stickToBottom.current = true
-      setMessages(Array.isArray(res?.messages) ? res.messages : [])
+      const fetched = Array.isArray(res?.messages) ? res.messages : []
+      oldest.current = fetched.length ? Math.min(...fetched.map((m) => m.id)) : null
+      scrollDown.current = true
+      setMessages(upsertMessages([], fetched, clearedUpTo.current, hidden.current))
       setHasMore(Boolean(res?.hasMore))
       setProblem(null)
       onActivity?.() // they're read now: the list and the badge change
     } catch (err) {
-      if (err.status === 404) setProblem({ kind: 'missing', text: "This conversation isn't available." })
-      else if (err.status === 403 && err.data?.blocked) setProblem({ kind: 'blocked', text: err.message })
+      const gone = err.status === 404 // they don't exist for you now (they blocked you, or the account is gone)
+      const blocked = err.status === 403 && Boolean(err.data?.blocked) // you blocked them (maybe in another tab)
+      if (gone || blocked) {
+        // Their online status is never shown across a block; and once they're gone for you, nor are their photo and headline.
+        setPerson((p) => p && { ...p, presence: null, ...(gone && { avatarVersion: 0, company: '', jobTitle: '', college: '' }) })
+        onActivity?.() // the list too: they leave it, or lose their dot
+      }
+      if (gone) setProblem({ kind: 'missing', text: "This conversation isn't available." })
+      else if (blocked) setProblem({ kind: 'blocked', text: err.message })
       else setProblem({ kind: 'error', text: err.message })
     }
   }, [api, userId, onActivity])
@@ -337,23 +578,38 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     load()
   }, [load])
 
+  /** Takes in one page of a poll: new and changed messages, and ones hidden or cleared elsewhere. True if some are theirs. */
+  function takeChanges(res) {
+    const before = clearedUpTo.current
+    applyMeta(res)
+    const hiddenNow = Array.isArray(res?.hidden) ? res.hidden.map(Number) : []
+    for (const id of hiddenNow) hidden.current.add(id) // "delete for me" in another tab or on another device
+    let incoming = Array.isArray(res?.messages) ? res.messages : []
+    // While older messages are still to load, leave out changes to them: one put in out of place would
+    // make "Show older messages" go on from there and skip the rest. It fetches them as they are now anyway.
+    if (olderLeft.current && oldest.current != null) incoming = incoming.filter((m) => m.id >= oldest.current)
+    const cleared = clearedUpTo.current !== before
+    if (!incoming.length && !hiddenNow.length && !cleared) return false
+    setMessages((list) => merge(list, incoming))
+    if (cleared && oldest.current != null && clearedUpTo.current >= oldest.current - 1) setHasMore(false) // nothing older is left
+    const editingId = editingRef.current?.id
+    if (editingId != null && (hidden.current.has(editingId) || editingId <= clearedUpTo.current)) stopEditing()
+    return incoming.some((m) => !m.fromMe)
+  }
+
   async function poll() {
     if (polling.current || !messages || problem) return
     polling.current = true
     try {
-      const res = await api(`/api/chats/${encodeURIComponent(userId)}?since=${version.current}`)
-      const before = clearedUpTo.current
-      applyMeta(res)
-      const incoming = Array.isArray(res?.messages) ? res.messages : []
-      if (incoming.length || clearedUpTo.current !== before) {
-        const fresh = incoming.filter((m) => m.id > lastId.current)
-        if (fresh.length) {
-          const el = logRef.current
-          stickToBottom.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
-        }
-        setMessages((list) => upsertMessages(list || [], incoming, clearedUpTo.current))
-        if (incoming.some((m) => !m.fromMe)) onActivity?.()
+      let theirs = false
+      for (let page = 1; ; page++) {
+        const res = await api(`/api/chats/${encodeURIComponent(userId)}?since=${version.current}`)
+        theirs = takeChanges(res) || theirs
+        // "more": that was a full page, so ask again at once, from the version it reached.
+        if (!res?.more) break
+        if (page === CATCH_UP_PAGES) return await load()
       }
+      if (theirs) onActivity?.()
     } catch (err) {
       // Blocked, unblocked or deleted meanwhile: show what is true now.
       if (err.status === 404 || err.status === 403) load()
@@ -364,14 +620,18 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
   usePolling(poll, CHAT_POLL_MS)
 
   async function loadOlder() {
-    if (!messages?.length) return
+    if (oldest.current == null) return
     setLoadingOlder(true)
     try {
-      const res = await api(`/api/chats/${encodeURIComponent(userId)}?before=${messages[0].id}`)
+      const res = await api(`/api/chats/${encodeURIComponent(userId)}?before=${oldest.current}`)
+      const older = Array.isArray(res?.messages) ? res.messages : []
+      if (older.length) oldest.current = Math.min(oldest.current, ...older.map((m) => m.id))
+      // Keep your place, if anything is added above it.
       const el = logRef.current
-      keepPosition.current = el ? { height: el.scrollHeight, top: el.scrollTop } : null
-      stickToBottom.current = false
-      setMessages((list) => upsertMessages(list, res?.messages || [], clearedUpTo.current))
+      if (el && older.some((m) => m.id > clearedUpTo.current && !hidden.current.has(m.id))) {
+        keepPosition.current = { height: el.scrollHeight, top: el.scrollTop }
+      }
+      setMessages((list) => merge(list, older))
       setHasMore(Boolean(res?.hasMore))
     } catch (err) {
       setSendError(err.message)
@@ -380,21 +640,28 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     }
   }
 
-  // Keep the view where it belongs after messages change: at the bottom for new ones, in place for older.
+  // Keep the view where it belongs after messages change: in place after older ones are added, at the
+  // end after loading and after you send, and following new messages only while you're at the end.
+  // Edits, deletions and changes further up never move it.
   useLayoutEffect(() => {
     const el = logRef.current
+    const newest = messages?.length ? messages[messages.length - 1].id : 0
+    const grew = newest > newestShown.current
+    newestShown.current = newest
     if (!el) return
     if (keepPosition.current) {
       el.scrollTop = el.scrollHeight - keepPosition.current.height + keepPosition.current.top
       keepPosition.current = null
-    } else if (stickToBottom.current) {
+    } else if (scrollDown.current || (grew && atBottom.current)) {
       el.scrollTop = el.scrollHeight
     }
+    scrollDown.current = false
   }, [messages])
 
   // ---------- writing ----------
   function chooseFile(chosen) {
     if (!chosen) return
+    if (sending) return setSendError(WAIT_TO_ATTACH) // one at a time: a pasted or dropped file would replace the one on its way
     const type = attachmentType(chosen.name, chosen.type)
     const wrong = attachmentProblem({ type, size: chosen.size })
     if (wrong) return setSendError(wrong)
@@ -418,8 +685,11 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
   async function send(event) {
     event?.preventDefault()
     if (editing) return saveEdit()
-    const body = cleanMessage(draft)
-    if (!file) {
+    // What goes out. You can go on typing (or start an edit) while a file uploads: that stays in the box.
+    const sentDraft = draft
+    const sentFile = file
+    const body = cleanMessage(sentDraft)
+    if (!sentFile) {
       const wrong = messageProblem(body)
       if (wrong) return setSendError(wrong)
     } else if ([...body].length > MESSAGE_MAX) {
@@ -427,28 +697,51 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     }
     setSending(true)
     setSendError('')
+    let attachmentId = null // this attempt's upload, until it is sent
     try {
-      let attachmentId = null
-      if (file) {
+      if (sentFile) {
+        await discardUploads() // an earlier attempt's first, so it doesn't count against your space as well
         setProgress(0)
-        attachmentId = await uploadAttachment(api, userId, file.file, file.type, setProgress)
+        await uploadAttachment(api, userId, sentFile.file, sentFile.type, { onStart: (id) => (attachmentId = id), onProgress: setProgress })
       }
       const res = await api(`/api/chats/${encodeURIComponent(userId)}`, { method: 'POST', body: attachmentId ? { body, attachmentId } : { body } })
-      stickToBottom.current = true
-      if (res?.message) setMessages((list) => upsertMessages(list || [], [res.message], clearedUpTo.current))
-      setDraft('')
-      setFile(null)
+      const sentAttachment = attachmentId
+      attachmentId = null
+      scrollDown.current = true
+      // Always a new list, so the view goes to the end even when a poll brought the message first.
+      setMessages((list) => [...merge(list, res?.message ? [res.message] : [])])
+      // Clear only what went out: text typed meanwhile stays, and so does an edit started meanwhile
+      // (its Cancel then brings back only what wasn't sent).
+      if (editingRef.current) setEditing((e) => e && { ...e, before: leftOver(e.before, sentDraft) })
+      else setDraft((d) => leftOver(d, sentDraft))
+      setFile((f) => (f === sentFile ? null : f))
+      setSendError((e) => (e === WAIT_TO_ATTACH ? '' : e))
+      if (sentAttachment) onFilesChanged?.()
       onActivity?.()
     } catch (err) {
+      if (attachmentId != null) {
+        // Not sent (a piece failed, or the message was refused): don't let it hold on to your space.
+        failedUploads.current.add(attachmentId)
+        discardUploads()
+      }
+      if (err.status === 413) {
+        quotaError.current = err.message // offered with "Manage your files"
+        onFilesChanged?.()
+      }
       setSendError(err.message)
       if (err.data?.canMessage === false) setCanMessage(false)
-      if (err.status === 404 && !file) load()
+      if (err.status === 404 && !sentFile) load()
       if (err.status === 403 && err.data?.blocked) load()
     } finally {
       setSending(false)
       setProgress(null)
       inputRef.current?.focus()
     }
+  }
+
+  function removeFile() {
+    setFile(null)
+    discardUploads() // anything a failed attempt with it left behind
   }
 
   function startEdit(m) {
@@ -462,29 +755,39 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     })
   }
 
-  function cancelEdit() {
-    setDraft(editing?.before ?? '')
+  /** Back to what was in the box before editing. (Reads a ref: replies call it after `editing` changed.) */
+  function stopEditing() {
+    setDraft(editingRef.current?.before ?? '')
     setEditing(null)
+  }
+
+  function cancelEdit() {
+    stopEditing()
     setSendError('')
     inputRef.current?.focus()
   }
 
   async function saveEdit() {
+    const { id, before } = editing
     const body = cleanMessage(draft)
     const wrong = messageProblem(body)
     if (wrong) return setSendError(wrong)
     setSending(true)
     setSendError('')
+    // Unless you went on to edit another message meanwhile, editing stops when the reply comes.
+    const stillEditing = () => editingRef.current?.id === id
     try {
-      const res = await api(`/api/chats/${encodeURIComponent(userId)}/messages/${editing.id}`, { method: 'PATCH', body: { body } })
-      setMessages((list) => upsertMessages(list || [], [res.message], clearedUpTo.current))
-      setDraft(editing.before)
-      setEditing(null)
+      const res = await api(`/api/chats/${encodeURIComponent(userId)}/messages/${id}`, { method: 'PATCH', body: { body } })
+      setMessages((list) => merge(list, [res.message]))
+      if (stillEditing()) {
+        setDraft(before)
+        setEditing(null)
+      }
       onActivity?.()
     } catch (err) {
       if (err.data?.editable === false || err.status === 409 || err.status === 404) {
         // Too late (or gone): stop editing, but keep the words, so they can go out as a new message.
-        setEditing(null)
+        if (stillEditing()) setEditing(null)
         setSendError(`${err.message} Your text is still in the box if you want to send it as a new message.`)
       } else {
         setSendError(err.message)
@@ -521,8 +824,9 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     if (!window.confirm(question)) return
     try {
       const res = await api(`/api/chats/${encodeURIComponent(userId)}/messages/${m.id}?for=everyone`, { method: 'DELETE' })
-      setMessages((list) => upsertMessages(list || [], [res.message], clearedUpTo.current))
-      if (editing?.id === m.id) cancelEdit()
+      setMessages((list) => merge(list, [res.message]))
+      if (editingRef.current?.id === m.id) cancelEdit()
+      if (m.attachment) onFilesChanged?.()
       onActivity?.()
     } catch (err) {
       setSendError(err.message)
@@ -531,12 +835,16 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
 
   async function deleteForMe(m) {
     if (!window.confirm(`Delete this message for you? ${who} will still have it.`)) return
+    // Gone at once, and kept out of whatever arrives later: a poll already on its way may still have it.
+    hidden.current.add(m.id)
+    setMessages((list) => merge(list, []))
     try {
       await api(`/api/chats/${encodeURIComponent(userId)}/messages/${m.id}?for=me`, { method: 'DELETE' })
-      setMessages((list) => (list || []).filter((x) => x.id !== m.id))
-      if (editing?.id === m.id) cancelEdit()
+      if (editingRef.current?.id === m.id) cancelEdit()
       onActivity?.()
     } catch (err) {
+      hidden.current.delete(m.id)
+      setMessages((list) => merge(list, [m]))
       setSendError(err.message)
     }
   }
@@ -546,9 +854,9 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     try {
       const res = await api(`/api/chats/${encodeURIComponent(userId)}/clear`, { method: 'POST', body: {} })
       if (Number(res?.clearedUpTo) > clearedUpTo.current) clearedUpTo.current = Number(res.clearedUpTo)
-      setMessages((list) => upsertMessages(list || [], [], clearedUpTo.current))
+      setMessages((list) => merge(list, []))
       setHasMore(false)
-      if (editing) cancelEdit()
+      if (editingRef.current) cancelEdit()
       onActivity?.()
     } catch (err) {
       setSendError(err.message)
@@ -559,13 +867,14 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
     try {
       setViewing({ url: await attachmentUrl(api, me, userId, attachment), attachment })
     } catch (err) {
-      setSendError(err.message)
+      setSendError(fileProblem(err).text)
     }
   }
 
   function messageActions(m) {
     const items = []
-    if (m.fromMe && canMessage && canEditMessage(m)) items.push({ label: 'Edit', icon: 'edit', onSelect: () => startEdit(m) })
+    // A message that couldn't be verified has no text to start an edit from.
+    if (m.fromMe && canMessage && canEditMessage(m) && !m.unverified) items.push({ label: 'Edit', icon: 'edit', onSelect: () => startEdit(m) })
     if (m.fromMe && !m.deleted) items.push({ label: 'Delete for everyone', icon: 'trash', danger: true, onSelect: () => deleteForEveryone(m) })
     items.push({ label: 'Delete for me', icon: 'x', onSelect: () => deleteForMe(m) })
     return items
@@ -579,8 +888,9 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
       className={cls('chat-thread', dragging && 'is-dragging')}
       onDragOver={(e) => {
         if (!canMessage || editing || !e.dataTransfer?.types?.includes('Files')) return
-        e.preventDefault()
-        setDragging(true)
+        e.preventDefault() // (also keeps the browser from opening the file instead)
+        if (sending) e.dataTransfer.dropEffect = 'none' // one file at a time
+        else setDragging(true)
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false)
@@ -598,10 +908,13 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
         </button>
         {person && (
           <button type="button" className="chat-person" onClick={() => onOpenPerson(person)} title={`Open ${who}'s profile`}>
-            <Avatar person={person} />
+            <AvatarWithPresence person={person} presence={person.presence} />
             <span className="chat-person-text">
               <span className="chat-person-name">{displayName(person)}</span>
-              {person.name && <span className="muted">{at(person.username)}</span>}
+              <span className="chat-person-sub">
+                {person.name && <span className="muted">{at(person.username)}</span>}
+                <PresenceText presence={person.presence} />
+              </span>
             </span>
           </button>
         )}
@@ -637,7 +950,17 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
         </p>
       ) : (
         <>
-          <div ref={logRef} className="chat-log" role="log" aria-label={`Messages with ${who}`} tabIndex={0}>
+          <div
+            ref={logRef}
+            className="chat-log"
+            role="log"
+            aria-label={`Messages with ${who}`}
+            tabIndex={0}
+            onScroll={(e) => {
+              const el = e.currentTarget
+              atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+            }}
+          >
             {hasMore && (
               <button type="button" className="btn btn-sm chat-older" onClick={loadOlder} disabled={loadingOlder}>
                 {loadingOlder ? 'Loading…' : 'Show older messages'}
@@ -678,7 +1001,7 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
                   </button>
                 </div>
               )}
-              {file && !editing && (
+              {file && (!editing || progress != null) && (
                 <div className="chat-banner chat-pending">
                   {file.previewUrl ? <img className="chat-pending-thumb" src={file.previewUrl} alt="" /> : <Icon name="file" />}
                   <span className="chat-pending-name">{file.name}</span>
@@ -686,7 +1009,7 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
                   {progress != null ? (
                     <progress className="chat-progress" value={progress} max={1} aria-label="Uploading" />
                   ) : (
-                    <button type="button" className="icon-btn" onClick={() => setFile(null)} aria-label={`Remove ${file.name}`} disabled={sending}>
+                    <button type="button" className="icon-btn" onClick={removeFile} aria-label={`Remove ${file.name}`} disabled={sending}>
                       <Icon name="x" size={16} />
                     </button>
                   )}
@@ -756,6 +1079,14 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
           {(sendError || left < 200) && (
             <p className={cls('chat-hint', sendError && 'is-error')} role={sendError ? 'alert' : undefined}>
               {sendError || `${plural(left, 'character')} left`}
+              {sendError && sendError === quotaError.current && (
+                <>
+                  {' '}
+                  <button type="button" className="link-btn chat-hint-action" onClick={onManageFiles}>
+                    Manage your files
+                  </button>
+                </>
+              )}
             </p>
           )}
           {dragging && <p className="chat-drop-hint">Drop a PDF or image (up to 5 MB) to attach it</p>}
@@ -786,9 +1117,14 @@ function Conversation({ api, me, userId, summary, onBack, onOpenPerson, onActivi
   )
 }
 
-/** One message: its file (if any), its text, time, "edited"/"Seen", and its ⋯ menu. */
+/**
+ * One message: its file (if any), its text, time, "edited"/"Seen", and its ⋯ menu. A message whose stored
+ * text failed the server's integrity check says so in place of the text (unlike a deleted one, it may
+ * still have its file).
+ */
 function MessageItem({ m, who, when, seen, editing, actions, file }) {
   const label = `${m.fromMe ? 'Your message' : `${who}'s message`}${when ? ` at ${clock(when)}` : ''}`
+  const sender = <span className="sr-only">{m.fromMe ? 'You' : who}: </span>
   return (
     <div className={cls('chat-msg', m.fromMe ? 'mine' : 'theirs', editing && 'is-editing')}>
       <div className="chat-line">
@@ -796,17 +1132,27 @@ function MessageItem({ m, who, when, seen, editing, actions, file }) {
         <div className="chat-content">
           {m.deleted ? (
             <p className="chat-bubble is-deleted">
-              <span className="sr-only">{m.fromMe ? 'You' : who}: </span>
+              {sender}
               {m.fromMe ? 'You deleted this message' : 'This message was deleted'}
             </p>
           ) : (
             <>
               {file}
-              {m.body && (
-                <p className={cls('chat-bubble', !m.attachment && isEmojiOnly(m.body) && 'is-jumbo')}>
-                  <span className="sr-only">{m.fromMe ? 'You' : who}: </span>
-                  {m.body}
+              {m.unverified ? (
+                <p className="chat-bubble is-unverified">
+                  <Icon name="alert" size={14} />
+                  <span>
+                    {sender}
+                    {UNVERIFIED_MESSAGE}
+                  </span>
                 </p>
+              ) : (
+                m.body && (
+                  <p className={cls('chat-bubble', !m.attachment && isEmojiOnly(m.body) && 'is-jumbo')}>
+                    {sender}
+                    {m.body}
+                  </p>
+                )
               )}
             </>
           )}
@@ -825,7 +1171,7 @@ function MessageItem({ m, who, when, seen, editing, actions, file }) {
 function AttachmentView({ api, me, them, attachment, onOpenImage }) {
   const image = isImageType(attachment.type)
   const [url, setUrl] = useState(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(null) // { text, unverified }
   const [busy, setBusy] = useState(false)
   const boxRef = useRef(null)
 
@@ -835,7 +1181,7 @@ function AttachmentView({ api, me, them, attachment, onOpenImage }) {
     const show = () =>
       attachmentUrl(api, me, them, attachment).then(
         (u) => !cancelled && setUrl(u),
-        (err) => !cancelled && setError(err.message),
+        (err) => !cancelled && setError(fileProblem(err)),
       )
     if (typeof IntersectionObserver !== 'function') {
       show()
@@ -858,11 +1204,11 @@ function AttachmentView({ api, me, them, attachment, onOpenImage }) {
 
   async function download() {
     setBusy(true)
-    setError('')
+    setError(null)
     try {
       await downloadAttachment(api, me, them, attachment)
     } catch (err) {
-      setError(err.message)
+      setError(fileProblem(err))
     } finally {
       setBusy(false)
     }
@@ -876,8 +1222,9 @@ function AttachmentView({ api, me, them, attachment, onOpenImage }) {
             <img src={url} alt={attachment.name} />
           </button>
         ) : (
-          <div className="chat-image-wait" role={error ? 'alert' : 'status'}>
-            {error ? `Couldn't load the image: ${error}` : 'Loading image…'}
+          <div className={cls('chat-image-wait', error?.unverified && 'is-unverified')} role={error ? 'alert' : 'status'}>
+            {error?.unverified && <Icon name="alert" size={18} />}
+            {!error ? 'Loading image…' : error.unverified ? error.text : `Couldn't load the image: ${error.text}`}
           </div>
         )}
       </div>
@@ -889,7 +1236,12 @@ function AttachmentView({ api, me, them, attachment, onOpenImage }) {
       <span className="chat-file-text">
         <span className="chat-file-name">{attachment.name}</span>
         <span className="muted">PDF · {formatBytes(attachment.size)}</span>
-        {error && <span className="chat-file-error">{error}</span>}
+        {error && (
+          <span className={cls('chat-file-error', error.unverified && 'is-unverified')} role="alert">
+            {error.unverified && <Icon name="alert" size={13} />}
+            {error.text}
+          </span>
+        )}
       </span>
       <button type="button" className="btn btn-sm" onClick={download} disabled={busy} aria-label={`Download ${attachment.name}`}>
         <Icon name="download" /> {busy ? 'Downloading…' : 'Download'}

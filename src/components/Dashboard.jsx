@@ -141,8 +141,9 @@ export function Dashboard({ session }) {
   const goTo = (name) => setPage({ name })
   const openPeople = (tab) =>
     setPage((cur) => ({ name: 'people', tab: tab || (requests ? 'requests' : 'followers'), query: cur.name === 'people' ? cur.query : '' }))
-  const openPerson = (person) =>
-    setPage((cur) => ({ name: 'person', person: { userId: person.userId, username: person.username, name: person.name }, back: cur }))
+  // What is already known about them (photo and headline too), shown while their profile loads.
+  const openPerson = ({ userId, username, name, avatarVersion, company, jobTitle, college }) =>
+    setPage((cur) => ({ name: 'person', person: { userId, username, name, avatarVersion, company, jobTitle, college }, back: cur }))
   const updatePage = (changes) => setPage((cur) => ({ ...cur, ...changes }))
   const openChat = (person) => setPage({ name: 'messages', chatWith: person?.userId ?? null })
 
@@ -237,7 +238,7 @@ export function Dashboard({ session }) {
             <span className="brand-mark" aria-hidden="true">
               <Icon name="briefcase" size={18} />
             </span>
-            <span>Referwise</span>
+            <span>ReferBuddy</span>
           </div>
           <div className="topbar-actions">
             {onDashboard && (
@@ -413,7 +414,7 @@ export function Dashboard({ session }) {
             </div>
           ) : (
             <Profile
-              person={{ name: user.name, username: user.username, email: user.email, memberSince: user.createdAt }}
+              person={{ ...user, memberSince: user.createdAt }}
               counts={followCounts}
               countsFailed={peopleFailed}
               onRetryCounts={reloadPeople}
@@ -428,8 +429,11 @@ export function Dashboard({ session }) {
             user={user}
             api={api}
             onChangeName={session.changeName}
+            onChangePhoto={session.changePhoto}
+            onChangeDetails={session.changeDetails}
             onChangeUsername={session.changeUsername}
             onChangePassword={session.changePassword}
+            onChangePresence={session.changePresence}
           />
         )}
 

@@ -1,9 +1,13 @@
 // SQLite storage through libSQL: a local file on your computer, or Turso (hosted SQLite) on Vercel.
-// One database holds the users, sessions, sign-in attempts, follows, blocks, messages, statuses and jobs.
+// One database holds the users, sessions, sign-in attempts, follows, blocks, messages and their files
+// (encrypted: see crypto.js), profile photos, statuses and jobs.
 // Every query that touches someone's data is scoped by their user id.
+import { randomInt } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { STATUSES_VERSION, upgradeStatuses } from '../src/lib/constants.js'
+import { presenceAt } from '../src/lib/presence.js'
+import { SEAL_OVERHEAD } from './crypto.js'
 
 /**
  * Local files (and :memory:) need libSQL's native SQLite build; Turso is reached over HTTPS with
@@ -33,6 +37,26 @@ const JOB_DATA_COLUMNS = `
   updated_at        TEXT NOT NULL`
 const JOB_COPY_COLUMNS =
   'id, company, role, job_id, job_link, location, source, referrer, referrer_linkedin, notes, applied_on, status, history, created_at, updated_at'
+
+// Messages m with a file that neither person can see any more: each of them cleared the chat past it
+// or hid it ("delete for me"). Nobody can ever open that file again, so it is deleted. A block doesn't
+// count: it can be undone, and then the file is visible again. (Migration 9 runs this over every chat
+// once, so any change must also work on the schema as it was then.)
+const UNSEEN_FILES = `m.attachment_id IS NOT NULL
+  AND (m.id <= coalesce((SELECT up_to FROM chat_clears c WHERE c.user_id = m.sender_id AND c.other_id = m.recipient_id), 0)
+       OR EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = m.sender_id AND h.message_id = m.id))
+  AND (m.id <= coalesce((SELECT up_to FROM chat_clears c WHERE c.user_id = m.recipient_id AND c.other_id = m.sender_id), 0)
+       OR EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = m.recipient_id AND h.message_id = m.id))`
+
+/** Statements that delete the files of the messages m matching `where` (args) that nobody can see any more. */
+function dropUnseenFiles(where, args) {
+  const unseen = (column) => `SELECT m.${column} FROM messages m WHERE ${where} AND ${UNSEEN_FILES}`
+  return [
+    { sql: `DELETE FROM attachment_parts WHERE attachment_id IN (${unseen('attachment_id')})`, args },
+    { sql: `DELETE FROM attachments WHERE id IN (${unseen('attachment_id')})`, args },
+    { sql: `UPDATE messages SET attachment_id = NULL WHERE id IN (${unseen('id')})`, args },
+  ]
+}
 
 // Migrations run in order and are recorded in meta.schemaVersion; each one is a single atomic batch.
 // Never edit a shipped entry; append a new one.
@@ -232,6 +256,54 @@ export const MIGRATIONS = [
     'ALTER TABLE messages ADD COLUMN attachment_id INTEGER',
     'CREATE UNIQUE INDEX messages_attachment ON messages (attachment_id) WHERE attachment_id IS NOT NULL',
   ],
+  // 9: "delete for me" takes a version from the same counter as message changes, so your other tabs and
+  // devices hear about it (hides from before this have version 0, which no poll asks about). Indexes so
+  // a poll reads only what changed, not the whole conversation. And files that nobody can see any more
+  // are deleted (from now on that happens when the second person hides or clears them).
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:9', datetime('now'))",
+    'ALTER TABLE message_hides ADD COLUMN version INTEGER NOT NULL DEFAULT 0',
+    'CREATE INDEX message_hides_version ON message_hides (version)',
+    'CREATE INDEX message_hides_user ON message_hides (user_id, version)',
+    'CREATE INDEX messages_pair_version ON messages (sender_id, recipient_id, version)',
+    'CREATE INDEX messages_unread_pair ON messages (recipient_id, sender_id) WHERE read_at IS NULL',
+    'CREATE INDEX attachments_unsent ON attachments (created_at) WHERE sent_at IS NULL',
+    ...dropUnseenFiles('1', []),
+  ],
+  // 10: encryption at rest: enc = 1 once a message text or file piece is encrypted (server/crypto.js); the
+  // ones stored before are encrypted when the app starts. Online status (last_seen_at, and whether you share
+  // it), profile details and photos. And the other person's id on each "delete for me", so a poll reads only
+  // that chat's hides instead of walking all of yours.
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:10', datetime('now'))",
+    'ALTER TABLE messages ADD COLUMN enc INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE attachment_parts ADD COLUMN enc INTEGER NOT NULL DEFAULT 0',
+    // Where encryption starts: the newest message and file stored before it. Only those may still be stored
+    // unencrypted, until the app has encrypted them; the app replaces this note with a signed upgrade record
+    // (see UPGRADE_NOTE below). No such record can exist before this migration: one found now was planted.
+    `INSERT OR REPLACE INTO meta (key, value) SELECT 'plainBefore', json_object(
+       'messages', (SELECT coalesce(max(id), 0) FROM messages),
+       'attachments', max((SELECT coalesce(max(id), 0) FROM attachments), (SELECT coalesce(max(attachment_id), 0) FROM attachment_parts)))`,
+    "DELETE FROM meta WHERE key = 'plainBeforeSealed'",
+    'ALTER TABLE users ADD COLUMN last_seen_at TEXT',
+    'ALTER TABLE users ADD COLUMN show_presence INTEGER NOT NULL DEFAULT 1',
+    "ALTER TABLE users ADD COLUMN company TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN job_title TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN college TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE users ADD COLUMN avatar_version INTEGER NOT NULL DEFAULT 0',
+    `CREATE TABLE avatars (
+       user_id    INTEGER PRIMARY KEY,
+       type       TEXT NOT NULL,
+       data       BLOB NOT NULL,
+       updated_at TEXT NOT NULL
+     ) STRICT`,
+    'ALTER TABLE message_hides ADD COLUMN other_id INTEGER NOT NULL DEFAULT 0',
+    `UPDATE message_hides SET other_id = coalesce(
+       (SELECT CASE WHEN m.sender_id = message_hides.user_id THEN m.recipient_id ELSE m.sender_id END
+        FROM messages m WHERE m.id = message_hides.message_id), 0)`,
+    'CREATE INDEX message_hides_chat ON message_hides (user_id, other_id, version)',
+    'DROP INDEX IF EXISTS message_hides_user', // replaced by message_hides_chat
+  ],
 ]
 
 // Two people may message each other while one follows the other (accepted) and neither has blocked
@@ -248,27 +320,141 @@ const pairArgs = (a, b) => [a, b, b, a]
 const VISIBLE = `m.id > coalesce((SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?), 0)
   AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = ? AND h.message_id = m.id)`
 const visibleArgs = (me, other) => [me, other, me]
-const MESSAGE_COLUMNS = `m.id, m.sender_id, m.body, m.created_at, m.edited_at, m.deleted_at, m.version,
-  a.id AS att_id, a.name AS att_name, a.type AS att_type, a.size AS att_size, a.parts AS att_parts`
-const MESSAGES_FROM = 'messages m LEFT JOIN attachments a ON a.id = m.attachment_id'
+const MESSAGE_COLUMNS = `m.id, m.sender_id, m.recipient_id, m.body, m.enc, m.created_at, m.edited_at, m.deleted_at, m.version,
+  m.attachment_id, a.id AS att_id, a.name AS att_name, a.type AS att_type, a.size AS att_size, a.parts AS att_parts`
+// A message's file is only its file if it was uploaded by its sender for its recipient.
+const MESSAGES_FROM = 'messages m LEFT JOIN attachments a ON a.id = m.attachment_id AND a.uploader_id = m.sender_id AND a.recipient_id = m.recipient_id'
 // RETURNING can't use a table alias.
-const RETURNED_COLUMNS = 'id, sender_id, body, created_at, edited_at, deleted_at, version'
-const NEXT_VERSION = '(SELECT coalesce(max(version), 0) + 1 FROM messages)'
+const RETURNED_COLUMNS = 'id, sender_id, recipient_id, body, enc, created_at, edited_at, deleted_at, version, attachment_id'
+// Every change to a message, and every "delete for me", takes the next number from one counter, so
+// "everything since version V" covers both and no two changes share a version.
+const NEXT_VERSION = `(SELECT max((SELECT coalesce(max(version), 0) FROM messages), (SELECT coalesce(max(version), 0) FROM message_hides)) + 1)`
+// Changes per ?since= poll. A client further behind gets `more` and asks again from where this page
+// stopped. Small enough that 200 of the longest messages stay well under Vercel's 4.5 MB reply limit.
+const CHANGES_PAGE = 200
 
-/** A message as `me` sees it. A deleted one keeps its place but has no text. */
-const toMessage = (me) => (r) => ({
+// ---------- encryption at rest: what a stored text or piece must verify against ----------
+/** Message row r as its text is sealed: its id, people, time and file (crypto.js messageAad). */
+const sealedAs = (r) => ({
   id: Number(r.id),
-  fromMe: Number(r.sender_id) === me,
-  body: r.deleted_at == null ? String(r.body) : '',
-  at: String(r.created_at),
-  editedAt: r.edited_at == null ? null : String(r.edited_at),
-  deleted: r.deleted_at != null,
-  version: Number(r.version),
-  attachment:
-    r.att_id == null || r.deleted_at != null
-      ? null
-      : { id: Number(r.att_id), name: String(r.att_name), type: String(r.att_type), size: Number(r.att_size), parts: Number(r.att_parts) },
+  senderId: Number(r.sender_id),
+  recipientId: Number(r.recipient_id),
+  createdAt: String(r.created_at),
+  attachmentId: r.attachment_id == null ? null : Number(r.attachment_id),
 })
+
+/**
+ * The text of message row r ({ id, body, enc, sender_id, recipient_id, created_at, attachment_id }),
+ * decrypted with `box`; null if it fails verification. Every message is stored encrypted, a file's empty
+ * caption too, so unencrypted text only counts in a row from before encryption while the upgrade is still
+ * running (`legacy`, from upgradeState: the newest such ids). Anywhere else it was written by someone
+ * without the key.
+ */
+function messageText(r, box, legacy = null) {
+  if (Number(r.enc) === 1) {
+    if (!box) throw new Error('Reading an encrypted message needs the message key.')
+    return box.openText(sealedAs(r), String(r.body))
+  }
+  return legacy && Number(r.id) <= legacy.messages ? String(r.body) : null
+}
+
+/**
+ * The bytes of file piece `piece` ({ attachmentId, uploaderId, recipientId, part }: the file's own people),
+ * stored as `data` with `enc`, decrypted with `box`; null if it fails verification. Unencrypted bytes only
+ * count in a file from before encryption while the upgrade runs (`legacy`, as for messageText).
+ */
+function pieceBytes(box, legacy, piece, data, enc) {
+  const bytes = Buffer.from(data)
+  if (Number(enc) === 1) return box.openPart(piece, bytes)
+  return legacy && piece.attachmentId <= legacy.attachments ? bytes : null
+}
+
+/** A message as `me` sees it. A deleted one keeps its place but has no text or file; nor has one that fails verification. */
+const toMessage = (me, box = null, legacy = null) => (r) => {
+  const text = r.deleted_at == null ? messageText(r, box, legacy) : ''
+  return {
+    id: Number(r.id),
+    fromMe: Number(r.sender_id) === me,
+    body: text ?? '',
+    ...(text === null && { unverified: true }),
+    at: String(r.created_at),
+    editedAt: r.edited_at == null ? null : String(r.edited_at),
+    deleted: r.deleted_at != null,
+    version: Number(r.version),
+    // A message that fails verification doesn't vouch for any file either (its text is sealed with the file's id).
+    attachment:
+      r.att_id == null || r.deleted_at != null || text === null
+        ? null
+        : { id: Number(r.att_id), name: String(r.att_name), type: String(r.att_type), size: Number(r.att_size), parts: Number(r.att_parts) },
+  }
+}
+
+// ---------- encryption at rest: the messages and files stored before it ----------
+// Migration 10 notes the newest message and file stored before encryption (UPGRADE_NOTE). Only rows up to
+// those ids may still be unencrypted, and only until the app has encrypted them. But anyone who can write to
+// the database could plant or change such a note, so the app turns it into an upgrade record signed with a
+// key from the pepper (UPGRADE_RECORD) and from then on believes only a valid record: none, or a broken one,
+// means that nothing unencrypted is accepted (and nothing is encrypted that could be a forgery).
+const UPGRADE_NOTE = 'plainBefore'
+const UPGRADE_RECORD = 'plainBeforeSealed'
+/**
+ * How long after it starts the upgrade may still accept and encrypt unencrypted rows from before encryption.
+ * It needs seconds; the limit means even an old copy of the record put back later can't reopen it for good.
+ */
+export const UPGRADE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+/** Nothing from before encryption is accepted unencrypted, and nothing waits for the upgrade. */
+const UPGRADED = Object.freeze({ legacy: null, waiting: false })
+
+/** What the upgrade record's signature covers. */
+const recordText = ({ messages, attachments, since, done }) => `upgrade:v1:${messages}:${attachments}:${since}:${done ? 'done' : 'running'}`
+/** The record { messages, attachments, since, done } as stored: JSON with its signature. */
+export const signUpgradeRecord = (box, record) => {
+  const { messages, attachments, since, done } = record
+  return JSON.stringify({ messages, attachments, since, done, mac: box.signRecord(recordText(record)) })
+}
+const isId = (n) => Number.isSafeInteger(n) && n >= 0
+/** The stored upgrade record, if its signature checks out with `box`'s key; otherwise null. */
+function readUpgradeRecord(box, value) {
+  let r
+  try {
+    r = JSON.parse(value)
+  } catch {
+    return null
+  }
+  if (!isId(r?.messages) || !isId(r.attachments) || typeof r.since !== 'string' || typeof r.done !== 'boolean') return null
+  return box.checkRecord(recordText(r), r.mac) ? { messages: r.messages, attachments: r.attachments, since: r.since, done: r.done } : null
+}
+/** Migration 10's note: { messages, attachments }, or null if it doesn't read as one. */
+function readUpgradeNote(value) {
+  try {
+    const { messages, attachments } = JSON.parse(value)
+    return isId(messages) && isId(attachments) ? { messages, attachments } : null
+  } catch {
+    return null
+  }
+}
+const upgradeExpired = (record) => !(Date.now() - Date.parse(record.since) < UPGRADE_WINDOW_MS)
+
+// ---------- people ----------
+// What everyone signed in sees of a person u besides name and username (people who blocked you don't
+// exist for you, so they never get this far).
+const DETAIL_COLUMNS = 'u.company, u.job_title, u.college, u.avatar_version'
+const detailsOf = (r) => ({
+  avatarVersion: Number(r.avatar_version ?? 0),
+  company: String(r.company ?? ''),
+  jobTitle: String(r.job_title ?? ''),
+  college: String(r.college ?? ''),
+})
+// Whether :me may see u's online status: both share their own, they are connected (an accepted follow
+// either way) and neither has blocked the other.
+const PRESENCE_COLUMNS = `u.last_seen_at,
+  (u.show_presence = 1 AND (SELECT show_presence FROM users WHERE id = :me) = 1
+   AND EXISTS (SELECT 1 FROM connections pc WHERE pc.status = 'accepted'
+                 AND ((pc.viewer_id = :me AND pc.owner_id = u.id) OR (pc.viewer_id = u.id AND pc.owner_id = :me)))
+   AND NOT EXISTS (SELECT 1 FROM blocks pb WHERE (pb.blocker_id = :me AND pb.blocked_id = u.id)
+                                            OR (pb.blocker_id = u.id AND pb.blocked_id = :me))) AS presence_visible`
+/** { online, lastSeenAt } judged at `now`, or null when that person's status is hidden from you. */
+const presenceOf = (r, now) => (Number(r.presence_visible) === 1 ? presenceAt(r.last_seen_at == null ? null : String(r.last_seen_at), now) : null)
 
 const BUMP_USERNAMES = `INSERT INTO meta (key, value) VALUES ('usernamesVersion', '1')
   ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
@@ -322,10 +508,17 @@ function rowToUser(row) {
     mustChangePassword: Number(row.must_change_password) === 1,
     createdAt: String(row.created_at),
     lastLoginAt: row.last_login_at == null ? null : String(row.last_login_at),
+    lastSeenAt: row.last_seen_at == null ? null : String(row.last_seen_at),
+    showPresence: Number(row.show_presence) === 1,
+    ...detailsOf(row),
   }
 }
 
-const USER_COLUMNS = 'id, email, name, username, password_hash, role, must_change_password, created_at, last_login_at'
+const USER_COLUMN_NAMES = [
+  'id', 'email', 'name', 'username', 'password_hash', 'role', 'must_change_password', 'created_at', 'last_login_at',
+  'last_seen_at', 'show_presence', 'company', 'job_title', 'college', 'avatar_version',
+]
+const USER_COLUMNS = USER_COLUMN_NAMES.join(', ')
 
 async function schemaVersion(client) {
   const row = (await client.execute("SELECT value FROM meta WHERE key = 'schemaVersion'")).rows[0]
@@ -368,6 +561,67 @@ async function setUp(client, { remote }) {
   }
 }
 
+/**
+ * A database on this computer runs each statement synchronously, so operations can only overlap around an
+ * interactive transaction, which stays open across awaits. Everything else waits for it to end instead of
+ * failing: an in-memory database has no connection but the transaction's, and a second connection to a file
+ * would get SQLITE_BUSY at once. (Code inside a transaction uses only the transaction.)
+ */
+function oneTransactionAtATime(client) {
+  let open = null // settles when the open transaction ends; null when none is open
+  // Each waits in a loop and then calls straight away, in the same synchronous step as the last check, so no
+  // transaction can start in between.
+  return {
+    async execute(...args) {
+      while (open) await open
+      return client.execute(...args)
+    },
+    async batch(...args) {
+      while (open) await open
+      return client.batch(...args)
+    },
+    async transaction(mode) {
+      while (open) await open
+      let resolveEnd
+      const mine = new Promise((resolve) => (resolveEnd = resolve))
+      open = mine
+      /** Called on commit, rollback and close; only the first call counts (by then another may be open). */
+      const end = () => {
+        if (open === mine) open = null
+        resolveEnd()
+      }
+      let tx
+      try {
+        tx = await client.transaction(mode)
+      } catch (err) {
+        end()
+        throw err
+      }
+      const ending = (fn) => async () => {
+        try {
+          return await fn()
+        } finally {
+          end()
+        }
+      }
+      return {
+        execute: (stmt) => tx.execute(stmt),
+        batch: (stmts) => tx.batch(stmts),
+        commit: ending(() => tx.commit()),
+        rollback: ending(() => tx.rollback()),
+        close() {
+          try {
+            tx.close()
+          } finally {
+            end()
+          }
+        },
+      }
+    },
+    close: () => client.close(),
+  }
+}
+
 /** Open the database ({ url, authToken, remote, file } from config.databaseConfig(), or { url: ':memory:' }). */
 export function openDatabase({ url, authToken, remote = false, file }) {
   if (file) mkdirSync(path.dirname(file), { recursive: true })
@@ -377,7 +631,10 @@ export function openDatabase({ url, authToken, remote = false, file }) {
   function init() {
     if (!starting) {
       starting = (async () => {
-        client ??= await createLibsqlClient({ url, authToken })
+        if (!client) {
+          const connected = await createLibsqlClient({ url, authToken })
+          client = remote ? connected : oneTransactionAtATime(connected)
+        }
         await setUp(client, { remote })
       })()
       starting.catch(() => {
@@ -388,6 +645,96 @@ export function openDatabase({ url, authToken, remote = false, file }) {
   }
   const run = (fn) => init().then(fn)
   const one = async (sql, args = []) => (await client.execute({ sql, args })).rows[0]
+  const metaValue = async (key) => (await one('SELECT value FROM meta WHERE key = ?', [key]))?.value ?? null
+
+  // This instance's view of the upgrade (see UPGRADE_NOTE), kept once it can't change any more.
+  let upgradeSeen = { box: undefined, state: null }
+  const warned = new Set()
+  const warnOnce = (message) => {
+    if (!warned.has(message)) console.error(message)
+    warned.add(message)
+  }
+
+  /**
+   * Which rows from before encryption may still be stored unencrypted, judged with `box` (whose key checks the
+   * upgrade record): { legacy: { messages, attachments } (the newest such ids) or null for none, waiting: true
+   * if they wait for the upgrade to begin (a pepper proven right is needed for that) }.
+   */
+  async function upgradeState(box) {
+    if (upgradeSeen.box === box && upgradeSeen.state) return upgradeSeen.state
+    const { rows } = await client.execute({ sql: 'SELECT key, value FROM meta WHERE key IN (?, ?)', args: [UPGRADE_RECORD, UPGRADE_NOTE] })
+    const stored = (key) => rows.find((r) => r.key === key)?.value
+    let state = UPGRADED
+    let final = true
+    if (stored(UPGRADE_RECORD) != null) {
+      const record = box ? readUpgradeRecord(box, String(stored(UPGRADE_RECORD))) : null
+      if (!box) final = false // can't be checked without the key
+      else if (!record) warnOnce('The upgrade record in the database is not valid (changed by someone without the pepper?): messages stored unencrypted are not accepted.')
+      else if (!record.done && !upgradeExpired(record)) {
+        state = { legacy: { messages: record.messages, attachments: record.attachments }, waiting: false }
+        final = false // until the upgrade is done
+      }
+    } else {
+      const note = stored(UPGRADE_NOTE) == null ? null : readUpgradeNote(String(stored(UPGRADE_NOTE)))
+      if (note && note.messages + note.attachments > 0) {
+        state = { legacy: null, waiting: true }
+        final = false
+      }
+    }
+    if (final) upgradeSeen = { box, state }
+    return state
+  }
+
+  /** Encrypt the messages up to id `upTo` stored unencrypted (empty file captions too), `batch` at a time. Returns how many. */
+  async function encryptOldMessages(box, upTo, batch) {
+    let count = 0
+    for (let after = 0; ; ) {
+      const { rows } = await client.execute({
+        sql: `SELECT id, sender_id, recipient_id, created_at, body, attachment_id FROM messages
+              WHERE id > ? AND id <= ? AND enc = 0 AND deleted_at IS NULL ORDER BY id LIMIT ?`,
+        args: [after, upTo, batch],
+      })
+      if (!rows.length) return count
+      const results = await client.batch(
+        rows.map((r) => ({
+          // Only while it is still as it was read: never over another pass's work, a newer edit or a deletion.
+          sql: `UPDATE messages SET body = ?, enc = 1 WHERE id = ? AND enc = 0 AND deleted_at IS NULL AND body = ?
+                  AND sender_id = ? AND recipient_id = ? AND created_at = ? AND attachment_id IS ?`,
+          args: [box.sealText(sealedAs(r), String(r.body)), r.id, r.body, r.sender_id, r.recipient_id, r.created_at, r.attachment_id],
+        })),
+        'write',
+      )
+      count += results.reduce((n, result) => n + result.rowsAffected, 0)
+      after = Number(rows.at(-1).id)
+    }
+  }
+
+  /** Encrypt the pieces of the files up to id `upTo` stored unencrypted, one at a time (each can be 1 MB). Returns how many. */
+  async function encryptOldParts(box, upTo) {
+    // A piece whose file is gone can never be fetched again (file ids are never reused): deleted, not kept readable.
+    await client.execute({
+      sql: `DELETE FROM attachment_parts WHERE attachment_id <= ? AND enc = 0
+              AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id = attachment_parts.attachment_id)`,
+      args: [upTo],
+    })
+    let count = 0
+    for (let after = [0, -1]; ; ) {
+      const r = await one(
+        `SELECT p.attachment_id, p.part, p.data, a.uploader_id, a.recipient_id FROM attachment_parts p JOIN attachments a ON a.id = p.attachment_id
+         WHERE p.enc = 0 AND p.attachment_id <= ? AND (p.attachment_id, p.part) > (?, ?) ORDER BY p.attachment_id, p.part LIMIT 1`,
+        [upTo, ...after],
+      )
+      if (!r) return count
+      const piece = { attachmentId: Number(r.attachment_id), uploaderId: Number(r.uploader_id), recipientId: Number(r.recipient_id), part: Number(r.part) }
+      after = [piece.attachmentId, piece.part]
+      const { rowsAffected } = await client.execute({
+        sql: `UPDATE attachment_parts SET data = ?, enc = 1 WHERE attachment_id = ? AND part = ? AND enc = 0
+                AND EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND recipient_id = ?)`,
+        args: [new Uint8Array(box.sealPart(piece, Buffer.from(r.data))), piece.attachmentId, piece.part, piece.attachmentId, piece.uploaderId, piece.recipientId],
+      })
+      count += rowsAffected
+    }
+  }
 
   return {
     init,
@@ -520,6 +867,77 @@ export function openDatabase({ url, authToken, remote = false, file }) {
 
     setName: (userId, name) => run(() => client.execute({ sql: 'UPDATE users SET name = ? WHERE id = ?', args: [name, userId] })),
 
+    // ----- online status, profile details and photos -----
+    /**
+     * Record that the user was active at `at`, unless that was already recorded after `notBefore` (checked
+     * in the update itself, so parallel requests write it once).
+     */
+    noteSeen: (userId, at, notBefore) =>
+      run(() =>
+        client.execute({
+          sql: 'UPDATE users SET last_seen_at = ? WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)',
+          args: [at, userId, notBefore],
+        }),
+      ),
+
+    setShowPresence: (userId, show) =>
+      run(() => client.execute({ sql: 'UPDATE users SET show_presence = ? WHERE id = ?', args: [show ? 1 : 0, userId] })),
+
+    /** Change the given details ({ company, jobTitle, college }; undefined ones stay). Returns all three. */
+    setProfileDetails: (userId, { company, jobTitle, college }) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `UPDATE users SET company = coalesce(?, company), job_title = coalesce(?, job_title), college = coalesce(?, college)
+                WHERE id = ? RETURNING company, job_title, college`,
+          args: [company ?? null, jobTitle ?? null, college ?? null, userId],
+        })
+        const r = rows[0] ?? {}
+        return { company: String(r.company ?? ''), jobTitle: String(r.job_title ?? ''), college: String(r.college ?? '') }
+      }),
+
+    /**
+     * Store or replace the user's photo. Returns its new version: random, so a photo never reuses the
+     * number of an earlier one, whose bytes browsers may still have cached under it.
+     */
+    setAvatar: (userId, type, data, at) =>
+      run(async () => {
+        const version = randomInt(1, 2 ** 47)
+        await client.batch(
+          [
+            {
+              sql: `INSERT INTO avatars (user_id, type, data, updated_at) VALUES (?, ?, ?, ?)
+                    ON CONFLICT (user_id) DO UPDATE SET type = excluded.type, data = excluded.data, updated_at = excluded.updated_at`,
+              args: [userId, type, new Uint8Array(data), at],
+            },
+            { sql: 'UPDATE users SET avatar_version = ? WHERE id = ?', args: [version, userId] },
+          ],
+          'write',
+        )
+        return version
+      }),
+
+    deleteAvatar: (userId) =>
+      run(() =>
+        client.batch(
+          [
+            { sql: 'DELETE FROM avatars WHERE user_id = ?', args: [userId] },
+            { sql: 'UPDATE users SET avatar_version = 0 WHERE id = ?', args: [userId] },
+          ],
+          'write',
+        ),
+      ),
+
+    /** ownerId's photo { type, data, version } for viewerId; null if there is none or the owner has blocked the viewer. */
+    readAvatar: (viewerId, ownerId) =>
+      run(async () => {
+        const r = await one(
+          `SELECT a.type, a.data, u.avatar_version FROM avatars a JOIN users u ON u.id = a.user_id
+           WHERE a.user_id = ? AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = a.user_id AND blocked_id = ?)`,
+          [ownerId, viewerId],
+        )
+        return r ? { type: String(r.type), data: Buffer.from(r.data), version: Number(r.avatar_version) } : null
+      }),
+
     /** New password; signs the user out everywhere except the session `keepTokenHash` (if given). */
     setPassword: (userId, passwordHash, { mustChangePassword = false, keepTokenHash = null } = {}) =>
       run(() =>
@@ -561,6 +979,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             },
             { sql: 'DELETE FROM attachments WHERE uploader_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?', args: [userId, userId] },
+            { sql: 'DELETE FROM avatars WHERE user_id = ?', args: [userId] },
             { sql: 'DELETE FROM users WHERE id = ?', args: [userId] },
             BUMP_USERNAMES,
           ],
@@ -573,7 +992,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
     listUsers: () =>
       run(async () => {
         const { rows } = await client.execute(`
-          SELECT u.id, u.email, u.name, u.username, u.role, u.created_at, u.last_login_at, u.must_change_password,
+          SELECT u.id, u.email, u.name, u.username, u.role, u.created_at, u.last_login_at, u.must_change_password, ${DETAIL_COLUMNS},
                  (SELECT count(*) FROM jobs j WHERE j.user_id = u.id) AS jobs,
                  (SELECT count(*) FROM connections c WHERE c.status = 'accepted' AND c.owner_id = u.id) AS followers,
                  (SELECT count(*) FROM connections c WHERE c.status = 'accepted' AND c.viewer_id = u.id) AS following
@@ -587,6 +1006,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           createdAt: String(r.created_at),
           lastLoginAt: r.last_login_at == null ? null : String(r.last_login_at),
           mustChangePassword: Number(r.must_change_password) === 1,
+          ...detailsOf(r),
           jobs: Number(r.jobs),
           followers: Number(r.followers),
           following: Number(r.following),
@@ -619,7 +1039,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
       run(async () =>
         rowToUser(
           await one(
-            `SELECT u.id, u.email, u.name, u.username, u.password_hash, u.role, u.must_change_password, u.created_at, u.last_login_at
+            `SELECT ${USER_COLUMN_NAMES.map((c) => `u.${c}`).join(', ')}
              FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?`,
             [tokenHash, now],
           ),
@@ -692,29 +1112,46 @@ export function openDatabase({ url, authToken, remote = false, file }) {
         return status === 'accepted' ? 'following' : status === 'pending' ? 'pending' : 'blocked'
       }),
 
-    /** { followers, following, requests, requested, blocked } for the user: other people by id, username and name. */
-    listConnections: (userId) =>
+    /**
+     * { followers, following, requests, requested, blocked } for the user: other people by id, username, name
+     * and details, and (in followers and following) their online status judged at `now`, where you may see it.
+     */
+    listConnections: (userId, now) =>
       run(async () => {
-        const person = (otherColumn, where) => ({
-          sql: `SELECT u.id AS user_id, u.username, u.name, COALESCE(c.responded_at, c.created_at) AS since
+        const person = (otherColumn, where, presence = 'NULL AS presence_visible') => ({
+          sql: `SELECT u.id AS user_id, u.username, u.name, ${DETAIL_COLUMNS}, ${presence}, COALESCE(c.responded_at, c.created_at) AS since
                 FROM connections c JOIN users u ON u.id = c.${otherColumn} WHERE ${where} ORDER BY since DESC, u.id`,
-          args: [userId],
+          args: { me: userId },
         })
         const [followers, following, requests, requested, blocked] = await client.batch(
           [
-            person('viewer_id', "c.owner_id = ? AND c.status = 'accepted'"),
-            person('owner_id', "c.viewer_id = ? AND c.status = 'accepted'"),
-            person('viewer_id', "c.owner_id = ? AND c.status = 'pending'"),
-            person('owner_id', "c.viewer_id = ? AND c.status = 'pending'"),
+            person('viewer_id', "c.owner_id = :me AND c.status = 'accepted'", PRESENCE_COLUMNS),
+            person('owner_id', "c.viewer_id = :me AND c.status = 'accepted'", PRESENCE_COLUMNS),
+            person('viewer_id', "c.owner_id = :me AND c.status = 'pending'"),
+            person('owner_id', "c.viewer_id = :me AND c.status = 'pending'"),
             {
-              sql: `SELECT u.id AS user_id, u.username, u.name, b.created_at AS since
-                    FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ? ORDER BY since DESC, u.id`,
-              args: [userId],
+              // Someone you blocked who blocked you too (from before blocks refused that) keeps their name here,
+              // so you can unblock them, but not their details or photo, which they hide from you.
+              sql: `SELECT u.id AS user_id, u.username, u.name, b.created_at AS since,
+                           ${[['company', "''"], ['job_title', "''"], ['college', "''"], ['avatar_version', '0']]
+                             .map(([column, blank]) => `CASE WHEN x.blocker_id IS NULL THEN u.${column} ELSE ${blank} END AS ${column}`)
+                             .join(', ')}
+                    FROM blocks b JOIN users u ON u.id = b.blocked_id
+                    LEFT JOIN blocks x ON x.blocker_id = u.id AND x.blocked_id = :me
+                    WHERE b.blocker_id = :me ORDER BY since DESC, u.id`,
+              args: { me: userId },
             },
           ],
           'read',
         )
-        const people = (r) => ({ userId: Number(r.user_id), username: String(r.username ?? ''), name: String(r.name ?? ''), since: String(r.since) })
+        const people = (r) => ({
+          userId: Number(r.user_id),
+          username: String(r.username ?? ''),
+          name: String(r.name ?? ''),
+          ...detailsOf(r),
+          presence: presenceOf(r, now), // null where presence_visible wasn't asked for
+          since: String(r.since),
+        })
         return {
           followers: followers.rows.map(people),
           following: following.rows.map(people),
@@ -748,24 +1185,31 @@ export function openDatabase({ url, authToken, remote = false, file }) {
     deleteConnection: (viewerId, ownerId) =>
       run(async () => (await client.execute({ sql: 'DELETE FROM connections WHERE viewer_id = ? AND owner_id = ?', args: [viewerId, ownerId] })).rowsAffected === 1),
 
-    /** blocker blocks blocked: any following between them (either way, accepted or pending) ends at once. */
+    /**
+     * blocker blocks blocked: any following between them (either way, accepted or pending) ends at once. False
+     * if there is no such person or they have blocked the blocker (checked in the insert itself, so two people
+     * blocking each other at the same moment end up with one block, never two).
+     */
     block: (blockerId, blockedId, now) =>
-      run(() =>
-        client.batch(
+      run(async () => {
+        const [, , blocked] = await client.batch(
           [
             {
               sql: `INSERT INTO blocks (blocker_id, blocked_id, created_at) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)
+                      AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?)
                     ON CONFLICT (blocker_id, blocked_id) DO NOTHING`,
-              args: [blockerId, blockedId, now, blockedId],
+              args: [blockerId, blockedId, now, blockedId, blockedId, blockerId],
             },
             {
               sql: 'DELETE FROM connections WHERE (viewer_id = ? AND owner_id = ?) OR (viewer_id = ? AND owner_id = ?)',
               args: [blockerId, blockedId, blockedId, blockerId],
             },
+            { sql: 'SELECT 1 AS ok FROM blocks WHERE blocker_id = ? AND blocked_id = ?', args: [blockerId, blockedId] },
           ],
           'write',
-        ),
-      ),
+        )
+        return blocked.rows.length > 0
+      }),
 
     /** True if blocker had blocked blocked. */
     unblock: (blockerId, blockedId) =>
@@ -811,8 +1255,8 @@ export function openDatabase({ url, authToken, remote = false, file }) {
       }),
 
     /**
-     * Find people for meId: username starting with the text, or name containing it. Leaves out meId,
-     * accounts that have not chosen a username yet, and anyone who has blocked meId.
+     * Find people for meId: username starting with the text, or name, company or college containing it.
+     * Leaves out meId, accounts that have not chosen a username yet, and anyone who has blocked meId.
      */
     searchPeople: (meId, text, max = 20) =>
       run(async () => {
@@ -820,13 +1264,14 @@ export function openDatabase({ url, authToken, remote = false, file }) {
         const handle = text.normalize('NFKC').trim().replace(/^@+/, '').toLowerCase()
         const name = text.normalize('NFKC').replace(/\s+/g, ' ').trim()
         const { rows } = await client.execute({
-          sql: `SELECT u.id, u.username, u.name,
+          sql: `SELECT u.id, u.username, u.name, ${DETAIL_COLUMNS},
                        (SELECT c.status FROM connections c WHERE c.viewer_id = :me AND c.owner_id = u.id) AS mine,
                        EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = :me AND b.blocked_id = u.id) AS blocked
                 FROM users u
                 WHERE u.id <> :me AND u.username IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = :me)
-                  AND (u.username LIKE :prefix ESCAPE '\\' OR u.name LIKE :contains ESCAPE '\\')
+                  AND (u.username LIKE :prefix ESCAPE '\\' OR u.name LIKE :contains ESCAPE '\\'
+                       OR u.company LIKE :contains ESCAPE '\\' OR u.college LIKE :contains ESCAPE '\\')
                 ORDER BY (u.username = :exact) DESC, (u.username LIKE :prefix ESCAPE '\\') DESC, u.username
                 LIMIT :max`,
           args: { me: meId, exact: handle, prefix: `${escape(handle)}%`, contains: `%${escape(name)}%`, max },
@@ -835,6 +1280,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           userId: Number(r.id),
           username: String(r.username),
           name: String(r.name ?? ''),
+          ...detailsOf(r),
           following: r.mine === 'accepted' ? 'yes' : r.mine === 'pending' ? 'requested' : 'no',
           blocked: Number(r.blocked) === 1,
         }))
@@ -845,69 +1291,102 @@ export function openDatabase({ url, authToken, remote = false, file }) {
     canMessage: (a, b) => run(async () => Number((await one(`SELECT ${CAN_MESSAGE} AS ok`, canMessageArgs(a, b))).ok) === 1),
 
     /**
-     * Store a message, but only if `from` may message `to` at this moment, with the file they uploaded
-     * for it (attachmentId, unsent) if any. Atomic. The stored message, or null if it can't be sent.
+     * Store a message, encrypted with `box`, but only if `from` may message `to` at this moment, with the
+     * file they uploaded for it if any: attachment { id, staleBefore }, unsent and started at or after
+     * staleBefore. Its text (a file's caption, even an empty one) is sealed together with the message's own
+     * id, so the row is inserted first and sealed in the same write transaction: nobody ever sees it
+     * unsealed, and any failure undoes it. The stored message, or null if it can't be sent.
      */
-    sendMessage: (from, to, body, at, attachmentId = null) =>
+    sendMessage: (from, to, body, at, { attachment = null, box }) =>
       run(async () => {
-        const fileReady = 'AND EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND recipient_id = ? AND sent_at IS NULL)'
-        const statements = [
-          {
-            sql: `INSERT INTO messages (sender_id, recipient_id, body, created_at, version, attachment_id)
-                  SELECT ?, ?, ?, ?, ${NEXT_VERSION}, ? WHERE ${CAN_MESSAGE} ${attachmentId == null ? '' : fileReady}
-                  RETURNING id`,
-            args: [from, to, body, at, attachmentId, ...canMessageArgs(from, to), ...(attachmentId == null ? [] : [attachmentId, from, to])],
-          },
-        ]
-        if (attachmentId != null) {
-          statements.push({
-            sql: 'UPDATE attachments SET sent_at = ? WHERE id = ? AND sent_at IS NULL AND EXISTS (SELECT 1 FROM messages WHERE attachment_id = ?)',
-            args: [at, attachmentId, attachmentId],
-          })
+        const attachmentId = attachment?.id ?? null
+        const fileReady = `AND EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND recipient_id = ? AND sent_at IS NULL
+                                       AND created_at >= ?)`
+        const tx = await client.transaction('write')
+        try {
+          const [inserted] = await tx.batch([
+            {
+              sql: `INSERT INTO messages (sender_id, recipient_id, body, enc, created_at, version, attachment_id)
+                    SELECT ?, ?, '', 0, ?, ${NEXT_VERSION}, ? WHERE ${CAN_MESSAGE} ${attachmentId == null ? '' : fileReady}
+                    RETURNING id`,
+              args: [from, to, at, attachmentId, ...canMessageArgs(from, to), ...(attachmentId == null ? [] : [attachmentId, from, to, attachment.staleBefore])],
+            },
+          ])
+          if (!inserted.rows[0]) {
+            await tx.rollback()
+            return null
+          }
+          const id = Number(inserted.rows[0].id)
+          const sealed = box.sealText({ id, senderId: from, recipientId: to, createdAt: at, attachmentId }, body)
+          const [, , stored] = await tx.batch([
+            { sql: 'UPDATE messages SET body = ?, enc = 1 WHERE id = ?', args: [sealed, id] },
+            { sql: 'UPDATE attachments SET sent_at = ? WHERE id = ? AND sent_at IS NULL', args: [at, attachmentId] },
+            { sql: `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, args: [id] },
+          ])
+          await tx.commit()
+          return toMessage(from, box)(stored.rows[0])
+        } catch (err) {
+          await tx.rollback().catch(() => {})
+          throw err
+        } finally {
+          tx.close()
         }
-        const [inserted] = await client.batch(statements, 'write')
-        const id = inserted.rows[0]?.id
-        if (id == null) return null
-        return toMessage(from)(await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, [Number(id)]))
       }),
 
     // ----- attachments -----
     /**
      * Start an upload: { result: 'ok', id } or 'cannot' (can't message them) or 'quota' (would go over
-     * `quota` bytes of files sent). Unsent uploads older than staleBefore are thrown away first.
+     * `quota` bytes of files, sent or still uploading: { used, pending } bytes now). Unsent uploads older
+     * than staleBefore are thrown away first. The quota is checked inside the insert itself, so parallel
+     * starts can't all count the same total; and it is all one round trip.
      */
     createAttachment: ({ uploader, recipient, name, type, size, parts, at, staleBefore, quota }) =>
       run(async () => {
         const stale = 'SELECT id FROM attachments WHERE sent_at IS NULL AND created_at < ?'
-        await client.batch(
+        const used = 'SELECT coalesce(sum(size), 0) FROM attachments WHERE uploader_id = ?'
+        const [, , inserted, usage] = await client.batch(
           [
             { sql: `DELETE FROM attachment_parts WHERE attachment_id IN (${stale})`, args: [staleBefore] },
             { sql: 'DELETE FROM attachments WHERE sent_at IS NULL AND created_at < ?', args: [staleBefore] },
+            {
+              sql: `INSERT INTO attachments (uploader_id, recipient_id, name, type, size, parts, created_at)
+                    SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${CAN_MESSAGE} AND (${used}) + ? <= ? RETURNING id`,
+              args: [uploader, recipient, name, type, size, parts, at, ...canMessageArgs(uploader, recipient), uploader, size, quota],
+            },
+            {
+              sql: `SELECT coalesce(sum(size), 0) AS used, coalesce(sum(CASE WHEN sent_at IS NULL THEN size END), 0) AS pending
+                    FROM attachments WHERE uploader_id = ?`,
+              args: [uploader],
+            },
           ],
           'write',
         )
-        const used = Number((await one('SELECT coalesce(sum(size), 0) AS n FROM attachments WHERE uploader_id = ?', [uploader])).n)
-        if (used + size > quota) return { result: 'quota', used }
-        const { rows } = await client.execute({
-          sql: `INSERT INTO attachments (uploader_id, recipient_id, name, type, size, parts, created_at)
-                SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${CAN_MESSAGE} RETURNING id`,
-          args: [uploader, recipient, name, type, size, parts, at, ...canMessageArgs(uploader, recipient)],
-        })
-        return rows[0] ? { result: 'ok', id: Number(rows[0].id) } : { result: 'cannot' }
+        if (inserted.rows[0]) return { result: 'ok', id: Number(inserted.rows[0].id) }
+        const { used: total, pending } = usage.rows[0]
+        if (Number(total) + size > quota) return { result: 'quota', used: Number(total), pending: Number(pending) }
+        return { result: 'cannot' }
       }),
 
-    /** An upload's details and progress: what has arrived, and the first bytes (to check the file type). */
-    attachmentStatus: (id) =>
+    /**
+     * An upload's details and progress: how many pieces and plain bytes have arrived. With `box`, also
+     * `head`: the file's first 1 KB (to check its type), decrypted as a piece of this file between these two
+     * people. The whole first piece is read for it, since only all of it can be verified, and in the same
+     * query, so it belongs to the very upload the progress describes. head is null if that piece is missing
+     * or fails verification. null if there is no such upload, or it was never sent and was started before
+     * staleBefore (it has expired).
+     */
+    attachmentStatus: (id, staleBefore, box = null) =>
       run(async () => {
         const r = await one(
           `SELECT a.*, (SELECT count(*) FROM attachment_parts p WHERE p.attachment_id = a.id) AS have,
-                  (SELECT coalesce(sum(length(p.data)), 0) FROM attachment_parts p WHERE p.attachment_id = a.id) AS bytes,
-                  (SELECT substr(p.data, 1, 1024) FROM attachment_parts p WHERE p.attachment_id = a.id AND p.part = 0) AS head
-           FROM attachments a WHERE a.id = ?`,
-          [id],
+                  (SELECT coalesce(sum(length(p.data) - ${SEAL_OVERHEAD} * (p.enc = 1)), 0) FROM attachment_parts p WHERE p.attachment_id = a.id) AS bytes
+                  ${box ? ', p0.data AS head, p0.enc AS head_enc' : ''}
+           FROM attachments a ${box ? 'LEFT JOIN attachment_parts p0 ON p0.attachment_id = a.id AND p0.part = 0' : ''}
+           WHERE a.id = ? AND (a.sent_at IS NOT NULL OR a.created_at >= ?)`,
+          [id, staleBefore],
         )
         if (!r) return null
-        return {
+        const upload = {
           id: Number(r.id),
           uploaderId: Number(r.uploader_id),
           recipientId: Number(r.recipient_id),
@@ -918,100 +1397,249 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           sentAt: r.sent_at == null ? null : String(r.sent_at),
           have: Number(r.have),
           bytes: Number(r.bytes),
-          head: r.head == null ? null : Buffer.from(r.head),
+        }
+        if (!box) return upload
+        const piece = { attachmentId: upload.id, uploaderId: upload.uploaderId, recipientId: upload.recipientId, part: 0 }
+        const head = r.head == null ? null : pieceBytes(box, (await upgradeState(box)).legacy, piece, r.head, r.head_enc)
+        return { ...upload, head: head && head.subarray(0, 1024) }
+      }),
+
+    /**
+     * Store one piece of an upload, encrypted with `box` as a piece of this file from `uploader` to
+     * `recipient`: only the uploader's, only before it is sent, only if it was started at or after
+     * staleBefore. A stored piece never changes (what was checked is what gets sent), so a piece sent again
+     * is kept as it was. 'stored', 'kept' (already there, same length), 'conflict' (already there with
+     * another length) or 'refused'.
+     */
+    storeAttachmentPart: ({ uploader, recipient, id, part, data, staleBefore, box }) =>
+      run(async () => {
+        const open = 'SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND recipient_id = ? AND sent_at IS NULL AND created_at >= ?'
+        const sealed = box.sealPart({ attachmentId: id, uploaderId: uploader, recipientId: recipient, part }, data)
+        const [inserted, existing] = await client.batch(
+          [
+            {
+              sql: `INSERT INTO attachment_parts (attachment_id, part, data, enc)
+                    SELECT ?, ?, ?, 1 WHERE EXISTS (${open} AND ? < parts)
+                    ON CONFLICT (attachment_id, part) DO NOTHING`,
+              args: [id, part, new Uint8Array(sealed), id, uploader, recipient, staleBefore, part],
+            },
+            {
+              sql: `SELECT length(data) - ${SEAL_OVERHEAD} * (enc = 1) AS n FROM attachment_parts WHERE attachment_id = ? AND part = ? AND EXISTS (${open})`,
+              args: [id, part, id, uploader, recipient, staleBefore],
+            },
+          ],
+          'write',
+        )
+        if (inserted.rowsAffected === 1) return 'stored'
+        if (!existing.rows[0]) return 'refused'
+        return Number(existing.rows[0].n) === data.length ? 'kept' : 'conflict'
+      }),
+
+    /** Throw away your own upload that was never sent: its pieces and its place in your quota. False if there is none. */
+    discardUpload: (uploader, recipient, id) =>
+      run(async () => {
+        const mine = 'id = ? AND uploader_id = ? AND recipient_id = ? AND sent_at IS NULL'
+        const [, removed] = await client.batch(
+          [
+            { sql: `DELETE FROM attachment_parts WHERE attachment_id IN (SELECT id FROM attachments WHERE ${mine})`, args: [id, uploader, recipient] },
+            { sql: `DELETE FROM attachments WHERE ${mine}`, args: [id, uploader, recipient] },
+          ],
+          'write',
+        )
+        return removed.rowsAffected === 1
+      }),
+
+    /**
+     * Every file `me` has sent that still exists, newest first, also those they hid or cleared on their side:
+     * { files: [{ attachmentId, messageId, name, type, size, sentAt, to: { userId, username, name, ...details } }],
+     * used }. used: the bytes that count against their quota (with uploads started at or after staleBefore and
+     * not sent yet). Someone who has blocked `me` doesn't exist for them, so that person's name, username and
+     * details are left out.
+     */
+    sentFiles: (me, staleBefore) =>
+      run(async () => {
+        const unlessBlocked = (column, blank) => `CASE WHEN b.blocker_id IS NULL THEN u.${column} ELSE ${blank} END AS ${column}`
+        const [files, usage] = await client.batch(
+          [
+            {
+              sql: `SELECT a.id, a.name, a.type, a.size, a.sent_at, m.id AS message_id, u.id AS user_id,
+                           CASE WHEN b.blocker_id IS NULL THEN u.username ELSE '' END AS username,
+                           CASE WHEN b.blocker_id IS NULL THEN u.name ELSE '' END AS person_name,
+                           ${['company', 'job_title', 'college'].map((c) => unlessBlocked(c, "''")).join(', ')},
+                           ${unlessBlocked('avatar_version', 0)}
+                    FROM attachments a
+                    JOIN messages m ON m.attachment_id = a.id
+                    JOIN users u ON u.id = a.recipient_id
+                    LEFT JOIN blocks b ON b.blocker_id = a.recipient_id AND b.blocked_id = a.uploader_id
+                    WHERE a.uploader_id = ? AND a.sent_at IS NOT NULL
+                    ORDER BY a.sent_at DESC, a.id DESC`,
+              args: [me],
+            },
+            {
+              sql: 'SELECT coalesce(sum(size), 0) AS n FROM attachments WHERE uploader_id = ? AND (sent_at IS NOT NULL OR created_at >= ?)',
+              args: [me, staleBefore],
+            },
+          ],
+          'read',
+        )
+        return {
+          files: files.rows.map((r) => ({
+            attachmentId: Number(r.id),
+            messageId: Number(r.message_id),
+            name: String(r.name),
+            type: String(r.type),
+            size: Number(r.size),
+            sentAt: String(r.sent_at),
+            to: { userId: Number(r.user_id), username: String(r.username ?? ''), name: String(r.person_name ?? ''), ...detailsOf(r) },
+          })),
+          used: Number(usage.rows[0].n),
         }
       }),
 
-    /** Store one piece of an upload (only the uploader's, and only before it is sent). False if refused. */
-    storeAttachmentPart: (uploader, id, part, data) =>
+    /**
+     * Delete, for both people, your own message that holds this file you sent: text and file erased, a
+     * tombstone left. Works whether or not you can still see it (hidden, cleared, blocked), so you can always
+     * free your space. The message's id, or null if no message of yours holds that file.
+     */
+    deleteSentFile: (me, attachmentId, at) =>
       run(async () => {
-        const result = await client.execute({
-          sql: `INSERT INTO attachment_parts (attachment_id, part, data)
-                SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM attachments WHERE id = ? AND uploader_id = ? AND sent_at IS NULL AND ? < parts)
-                ON CONFLICT (attachment_id, part) DO UPDATE SET data = excluded.data`,
-          args: [id, part, new Uint8Array(data), id, uploader, part],
-        })
-        return result.rowsAffected === 1
+        const holder = 'SELECT 1 FROM messages WHERE attachment_id = ? AND sender_id = ? AND deleted_at IS NULL'
+        const [, , updated] = await client.batch(
+          [
+            { sql: `DELETE FROM attachment_parts WHERE attachment_id = ? AND EXISTS (${holder})`, args: [attachmentId, attachmentId, me] },
+            { sql: `DELETE FROM attachments WHERE id = ? AND uploader_id = ? AND EXISTS (${holder})`, args: [attachmentId, me, attachmentId, me] },
+            {
+              sql: `UPDATE messages SET body = '', enc = 0, deleted_at = ?, edited_at = NULL, attachment_id = NULL, version = ${NEXT_VERSION}
+                    WHERE attachment_id = ? AND sender_id = ? AND deleted_at IS NULL RETURNING id`,
+              args: [at, attachmentId, me],
+            },
+          ],
+          'write',
+        )
+        return updated.rows[0] ? Number(updated.rows[0].id) : null
       }),
 
     /**
-     * One piece of a file in a message between me and other, if me can still see that message (not
-     * deleted, not cleared or hidden on their side). null otherwise.
+     * One piece of a file in a message between me and other, if me can still see that message (not deleted,
+     * not cleared or hidden on their side) and the file was uploaded by that message's sender for its
+     * recipient, decrypted with `box`: { data }, or { unverified: true } when the piece fails verification
+     * (changed, or from another file or position) or the message holding the file does (its text is sealed
+     * with the file's id, so a message given another file fails). null otherwise.
      */
-    readAttachmentPart: (me, other, id, part) =>
+    readAttachmentPart: (me, other, id, part, box) =>
       run(async () => {
         const r = await one(
-          `SELECT p.data FROM attachment_parts p
-           JOIN messages m ON m.attachment_id = p.attachment_id
+          `SELECT p.data AS piece, p.enc AS piece_enc, m.id, m.sender_id, m.recipient_id, m.created_at, m.body, m.enc, m.attachment_id
+           FROM attachment_parts p
+           JOIN attachments a ON a.id = p.attachment_id
+           JOIN messages m ON m.attachment_id = a.id AND m.sender_id = a.uploader_id AND m.recipient_id = a.recipient_id
            WHERE p.attachment_id = ? AND p.part = ? AND m.deleted_at IS NULL AND ${PAIR} AND ${VISIBLE}`,
           [id, part, ...pairArgs(me, other), ...visibleArgs(me, other)],
         )
-        return r ? Buffer.from(r.data) : null
+        if (!r) return null
+        const { legacy } = await upgradeState(box)
+        if (messageText(r, box, legacy) === null) return { unverified: true }
+        const piece = { attachmentId: id, uploaderId: Number(r.sender_id), recipientId: Number(r.recipient_id), part }
+        const data = pieceBytes(box, legacy, piece, r.piece, r.piece_enc)
+        return data ? { data } : { unverified: true }
       }),
 
     /**
-     * The conversation between me and other, as me sees it: the newest `limit` messages, older ones
-     * (before an id), or everything that is new or changed since a version (for polling). Marks the
-     * ones they sent me as read.
-     * { messages (oldest first), hasMore, seenUpTo (the last of mine they've read), version, clearedUpTo }
+     * The conversation between me and other, as me sees it (texts decrypted with `box`): the newest `limit`
+     * messages, older ones (before an id), or what is new or changed since a version (for polling):
+     * messages in version order, at most CHANGES_PAGE of them (more: true when there are further ones), and
+     * `hidden`, the ids of the messages me hid ("delete for me") in that span. Marks the ones they sent me
+     * as read.
+     * { messages, hasMore, more, hidden, seenUpTo (the last of mine they've read), version (where the next
+     *   ?since= poll starts), clearedUpTo, canMessage, history (whether they ever had any messages at all) }
      */
-    readConversation: (me, other, { since = null, after = null, before = null, at, limit = 50 }) =>
+    readConversation: (me, other, { box, since = null, after = null, before = null, at, limit = 50 }) =>
       run(async () => {
+        const { legacy } = await upgradeState(box)
         const from = `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE ${PAIR} AND ${VISIBLE}`
         const base = [...pairArgs(me, other), ...visibleArgs(me, other)]
         let select
-        if (since != null) select = { sql: `${from} AND m.version > ? ORDER BY m.id LIMIT 1000`, args: [...base, since] }
+        // Changes come in version order, so a page can stop exactly after its last one.
+        if (since != null) select = { sql: `${from} AND m.version > ? ORDER BY m.version LIMIT ${CHANGES_PAGE + 1}`, args: [...base, since] }
         else if (after != null) select = { sql: `${from} AND m.id > ? ORDER BY m.id LIMIT 500`, args: [...base, after] }
         else if (before != null) select = { sql: `${from} AND m.id < ? ORDER BY m.id DESC LIMIT ?`, args: [...base, before, limit + 1] }
         else select = { sql: `${from} ORDER BY m.id DESC LIMIT ?`, args: [...base, limit + 1] }
-        const [, found, seen, cursor] = await client.batch(
+        // Only this chat's hides, straight from (user_id, other_id, version): my hides in other chats are
+        // never read, however many there are.
+        const hides = {
+          sql: 'SELECT message_id, version FROM message_hides WHERE user_id = ? AND other_id = ? AND version > ?',
+          args: [me, other, since],
+        }
+        const [, found, seen, cursor, hid] = await client.batch(
           [
             { sql: 'UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL', args: [at, me, other] },
             select,
             { sql: 'SELECT max(id) AS id FROM messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NOT NULL', args: [me, other] },
             {
-              sql: `SELECT (SELECT coalesce(max(m.version), 0) FROM messages m WHERE ${PAIR}) AS version,
-                           coalesce((SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?), 0) AS cleared`,
-              args: [...pairArgs(me, other), me, other],
+              // The newest change here: each direction's newest version straight from its index (one OR'd
+              // max would read the whole conversation), and my own newest "delete for me" in this chat.
+              sql: `SELECT max(coalesce((SELECT max(version) FROM messages WHERE sender_id = ? AND recipient_id = ?), 0),
+                               coalesce((SELECT max(version) FROM messages WHERE sender_id = ? AND recipient_id = ?), 0),
+                               coalesce((SELECT max(version) FROM message_hides WHERE user_id = ? AND other_id = ?), 0)) AS version,
+                           coalesce((SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?), 0) AS cleared,
+                           ${CAN_MESSAGE} AS can_message,
+                           (EXISTS (SELECT 1 FROM messages WHERE sender_id = ? AND recipient_id = ?)
+                            OR EXISTS (SELECT 1 FROM messages WHERE sender_id = ? AND recipient_id = ?)) AS history`,
+              args: [me, other, other, me, me, other, me, other, ...canMessageArgs(me, other), ...pairArgs(me, other)],
             },
+            ...(since == null ? [] : [hides]),
           ],
           'write',
         )
-        let messages = found.rows.map(toMessage(me))
+        let messages = found.rows.map(toMessage(me, box, legacy))
+        let version = Number(cursor.rows[0].version)
         let hasMore = false
-        if (since == null && after == null) {
+        let more = false
+        if (since != null && messages.length > CHANGES_PAGE) {
+          messages = messages.slice(0, CHANGES_PAGE)
+          version = messages.at(-1).version // versions are unique, so the next page starts right after this one
+          more = true
+        } else if (since == null && after == null) {
           hasMore = messages.length > limit
           messages = messages.slice(0, limit).reverse()
         }
         return {
           messages,
           hasMore,
+          more,
+          hidden: (hid?.rows ?? []).filter((r) => Number(r.version) <= version).map((r) => Number(r.message_id)),
           seenUpTo: seen.rows[0]?.id == null ? null : Number(seen.rows[0].id),
-          version: Number(cursor.rows[0].version),
+          version,
           clearedUpTo: Number(cursor.rows[0].cleared),
+          canMessage: Number(cursor.rows[0].can_message) === 1,
+          history: Number(cursor.rows[0].history) === 1,
         }
       }),
 
     /**
      * Change the text of your own message, if it was sent at or after `notBefore` and you may still
-     * message them. { result: 'ok', message } or { result: 'missing' | 'deleted' | 'late' | 'cannot' }.
+     * message them. The new text is encrypted with `box`, bound to the same row, people, time and file as
+     * before. { result: 'ok', message } or { result: 'missing' | 'deleted' | 'late' | 'cannot' }.
      */
-    editMessage: (me, other, id, body, at, notBefore) =>
+    editMessage: (me, other, id, body, at, notBefore, box) =>
       run(async () => {
         const current = await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ? AND m.sender_id = ? AND m.recipient_id = ?`, [id, me, other])
         if (!current) return { result: 'missing' }
         if (current.deleted_at != null) return { result: 'deleted' }
         if (String(current.created_at) < notBefore) return { result: 'late' }
-        if (String(current.body) === body) return { result: 'ok', message: toMessage(me)(current) }
-        // The same conditions again in the update itself, so nothing can slip in between.
+        const { legacy } = await upgradeState(box)
+        if (messageText(current, box, legacy) === body) return { result: 'ok', message: toMessage(me, box, legacy)(current) }
+        // The same conditions again in the update itself, so nothing can slip in between; and the row must
+        // still be the one the text is sealed for (its time and file).
         const { rows } = await client.execute({
-          sql: `UPDATE messages SET body = ?, edited_at = ?, version = ${NEXT_VERSION}
-                WHERE id = ? AND sender_id = ? AND recipient_id = ? AND deleted_at IS NULL AND created_at >= ? AND ${CAN_MESSAGE}
+          sql: `UPDATE messages SET body = ?, enc = 1, edited_at = ?, version = ${NEXT_VERSION}
+                WHERE id = ? AND sender_id = ? AND recipient_id = ? AND created_at = ? AND attachment_id IS ?
+                  AND deleted_at IS NULL AND created_at >= ? AND ${CAN_MESSAGE}
                 RETURNING ${RETURNED_COLUMNS}`,
-          args: [body, at, id, me, other, notBefore, ...canMessageArgs(me, other)],
+          args: [box.sealText(sealedAs(current), body), at, id, me, other, current.created_at, current.attachment_id, notBefore, ...canMessageArgs(me, other)],
         })
         if (!rows[0]) return { result: 'cannot' }
-        return { result: 'ok', message: toMessage(me)(await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, [id])) }
+        return { result: 'ok', message: toMessage(me, box, legacy)(await one(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGES_FROM} WHERE m.id = ?`, [id])) }
       }),
 
     /** Delete your own message for both of you: its text and file are erased. { result: 'ok', message } | 'not-yours' | 'missing'. */
@@ -1023,7 +1651,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             { sql: `DELETE FROM attachment_parts WHERE attachment_id = (${mine})`, args: [id, me, other] },
             { sql: `DELETE FROM attachments WHERE id = (${mine})`, args: [id, me, other] },
             {
-              sql: `UPDATE messages SET body = '', deleted_at = ?, edited_at = NULL, attachment_id = NULL, version = ${NEXT_VERSION}
+              sql: `UPDATE messages SET body = '', enc = 0, deleted_at = ?, edited_at = NULL, attachment_id = NULL, version = ${NEXT_VERSION}
                     WHERE id = ? AND sender_id = ? AND recipient_id = ? AND deleted_at IS NULL
                     RETURNING ${RETURNED_COLUMNS}`,
               args: [at, id, me, other],
@@ -1038,21 +1666,32 @@ export function openDatabase({ url, authToken, remote = false, file }) {
         return { result: 'ok', message: toMessage(me)(existing) } // already deleted
       }),
 
-    /** Hide one message from `me` only ("delete for me"). False if there is no such message between them. */
+    /**
+     * Hide one message from `me` only ("delete for me"). The hide gets a version, so me's other tabs and
+     * devices learn of it when they poll (the other person never does). If the other person can't see the
+     * message either, its file is deleted. False if there is no such message between them.
+     */
     hideMessage: (me, other, id, at) =>
       run(async () => {
         if (!(await one(`SELECT 1 AS ok FROM messages m WHERE m.id = ? AND ${PAIR}`, [id, ...pairArgs(me, other)]))) return false
         await client.batch(
           [
-            { sql: 'INSERT INTO message_hides (user_id, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING', args: [me, id] },
+            {
+              sql: `INSERT INTO message_hides (user_id, message_id, other_id, version) VALUES (?, ?, ?, ${NEXT_VERSION}) ON CONFLICT DO NOTHING`,
+              args: [me, id, other],
+            },
             { sql: 'UPDATE messages SET read_at = ? WHERE id = ? AND recipient_id = ? AND read_at IS NULL', args: [at, id, me] },
+            ...dropUnseenFiles('m.id = ?', [id]),
           ],
           'write',
         )
         return true
       }),
 
-    /** Clear the conversation on `me`'s side only: everything up to now disappears for them. Returns the last cleared id. */
+    /**
+     * Clear the conversation on `me`'s side only: everything up to now disappears for them, and the files
+     * in it that the other person can't see either are deleted. Returns the last cleared id.
+     */
     clearChat: (me, other, at) =>
       run(async () => {
         const [, , cleared] = await client.batch(
@@ -1065,6 +1704,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             },
             { sql: 'UPDATE messages SET read_at = ? WHERE recipient_id = ? AND sender_id = ? AND read_at IS NULL', args: [at, me, other] },
             { sql: 'SELECT up_to FROM chat_clears WHERE user_id = ? AND other_id = ?', args: [me, other] },
+            ...dropUnseenFiles(PAIR, pairArgs(me, other)),
           ],
           'write',
         )
@@ -1073,10 +1713,11 @@ export function openDatabase({ url, authToken, remote = false, file }) {
 
     /**
      * Everyone `me` can message, plus anyone they still have messages with (that they can see); never
-     * anyone blocked either way. [{ userId, username, name, canMessage, unread, last: { body, at, fromMe,
-     * deleted } | null }], newest conversation first.
+     * anyone blocked either way. [{ userId, username, name, ...details, presence, canMessage, unread,
+     * last: { body, at, fromMe, deleted, file, unverified? } | null }], newest conversation first. Previews
+     * are decrypted with `box`; online status is judged at `now`.
      */
-    listChats: (me) =>
+    listChats: (me, { box, now }) =>
       run(async () => {
         // The same visibility rule as VISIBLE, written for the person u in this query.
         const visibleToMe = `m.id > coalesce((SELECT up_to FROM chat_clears cc WHERE cc.user_id = :me AND cc.other_id = u.id), 0)
@@ -1088,40 +1729,50 @@ export function openDatabase({ url, authToken, remote = false, file }) {
                    UNION SELECT recipient_id FROM messages WHERE sender_id = :me
                    UNION SELECT sender_id FROM messages WHERE recipient_id = :me
                  )
-                 SELECT u.id, u.username, u.name,
+                 SELECT u.id, u.username, u.name, ${DETAIL_COLUMNS}, ${PRESENCE_COLUMNS},
                         EXISTS (SELECT 1 FROM connections c WHERE c.status = 'accepted'
                                   AND ((c.viewer_id = :me AND c.owner_id = u.id) OR (c.viewer_id = u.id AND c.owner_id = :me))) AS connected,
                         (SELECT count(*) FROM messages m WHERE m.sender_id = u.id AND m.recipient_id = :me
                            AND m.read_at IS NULL AND m.deleted_at IS NULL AND ${visibleToMe}) AS unread,
-                        lm.body AS last_body, lm.created_at AS last_at, lm.sender_id AS last_sender, lm.deleted_at AS last_deleted,
+                        lm.id AS last_id, lm.body AS last_body, lm.enc AS last_enc, lm.created_at AS last_at, lm.sender_id AS last_sender,
+                        lm.recipient_id AS last_recipient, lm.attachment_id AS last_attachment, lm.deleted_at AS last_deleted,
                         la.name AS last_file_name, la.type AS last_file_type
                  FROM partners p
                  JOIN users u ON u.id = p.other
                  LEFT JOIN messages lm ON lm.id = (SELECT max(m.id) FROM messages m
                                                    WHERE ((m.sender_id = :me AND m.recipient_id = u.id) OR (m.sender_id = u.id AND m.recipient_id = :me))
                                                      AND ${visibleToMe})
-                 LEFT JOIN attachments la ON la.id = lm.attachment_id
+                 LEFT JOIN attachments la ON la.id = lm.attachment_id AND la.uploader_id = lm.sender_id AND la.recipient_id = lm.recipient_id
                  WHERE u.id <> :me AND u.username IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = :me))`,
           args: { me },
         })
+        const { legacy } = await upgradeState(box)
+        const preview = (r) => {
+          const last = {
+            id: r.last_id, body: r.last_body, enc: r.last_enc, sender_id: r.last_sender, recipient_id: r.last_recipient,
+            created_at: r.last_at, attachment_id: r.last_attachment,
+          }
+          const text = r.last_deleted == null ? messageText(last, box, legacy) : ''
+          return {
+            body: [...(text ?? '')].slice(0, PREVIEW_MAX).join(''),
+            ...(text === null && { unverified: true }),
+            at: String(r.last_at),
+            fromMe: Number(r.last_sender) === me,
+            deleted: r.last_deleted != null,
+            file: r.last_file_name == null || text === null ? null : { name: String(r.last_file_name), type: String(r.last_file_type) },
+          }
+        }
         const chats = rows
           .map((r) => ({
             userId: Number(r.id),
             username: String(r.username),
             name: String(r.name ?? ''),
+            ...detailsOf(r),
+            presence: presenceOf(r, now),
             canMessage: Number(r.connected) === 1,
             unread: Number(r.unread),
-            last:
-              r.last_at == null
-                ? null
-                : {
-                    body: r.last_deleted == null ? [...String(r.last_body)].slice(0, PREVIEW_MAX).join('') : '',
-                    at: String(r.last_at),
-                    fromMe: Number(r.last_sender) === me,
-                    deleted: r.last_deleted != null,
-                    file: r.last_file_name == null ? null : { name: String(r.last_file_name), type: String(r.last_file_type) },
-                  },
+            last: r.last_at == null ? null : preview(r),
           }))
           // A conversation you cleared with someone you can't message any more has nothing left to show.
           .filter((c) => c.canMessage || c.last)
@@ -1146,6 +1797,86 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           ).n,
         ),
       ),
+
+    /**
+     * Which rows from before encryption may still be stored unencrypted: { legacy, waiting } (see the
+     * function of the same name above). Read again on every call until it can't change any more.
+     */
+    upgradeState: (box) => run(() => upgradeState(box)),
+
+    /**
+     * The upgrade's first step, as the app starts (quick): migration 10's note becomes the upgrade record,
+     * signed with `box` (whose pepper must be proven right: a record signed with a wrong one would turn out
+     * broken once the right one is back, and the old messages with it). The note is only believed while
+     * nothing in the database is encrypted yet, so it is the migration's own: once anything is encrypted, a
+     * note can only have been planted (and replacing a deleted record with it would let the upgrade encrypt
+     * forgeries). A note saying there was nothing before encryption is just dropped, and needs no box: a
+     * database file on this computer is compacted all the same, so nothing deleted before the upgrade stays
+     * readable in its free space. Returns upgradeState(box).
+     */
+    prepareUpgrade: (box) =>
+      run(async () => {
+        const [recordRow, noteRow] = await Promise.all([metaValue(UPGRADE_RECORD), metaValue(UPGRADE_NOTE)])
+        if (recordRow == null && noteRow != null) {
+          const note = readUpgradeNote(String(noteRow))
+          if (!note || note.messages + note.attachments === 0) {
+            const dropped = await client.execute({ sql: 'DELETE FROM meta WHERE key = ? AND value = ?', args: [UPGRADE_NOTE, noteRow] })
+            if (dropped.rowsAffected === 1 && !remote) await client.execute('VACUUM')
+          } else if (box) {
+            const record = signUpgradeRecord(box, { ...note, since: new Date().toISOString(), done: false })
+            const [created] = await client.batch(
+              [
+                {
+                  sql: `INSERT INTO meta (key, value) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = ?)
+                          AND (SELECT value FROM meta WHERE key = ?) = ?
+                          AND NOT EXISTS (SELECT 1 FROM messages WHERE enc = 1) AND NOT EXISTS (SELECT 1 FROM attachment_parts WHERE enc = 1)`,
+                  args: [UPGRADE_RECORD, record, UPGRADE_RECORD, UPGRADE_NOTE, noteRow],
+                },
+                { sql: 'DELETE FROM meta WHERE key = ?', args: [UPGRADE_NOTE] }, // used up, or not to be believed
+              ],
+              'write',
+            )
+            if (created.rowsAffected === 0 && (await metaValue(UPGRADE_RECORD)) == null) {
+              console.error('Ignored a note in the database about messages stored before encryption: messages are encrypted already, so it was not written by the upgrade.')
+            }
+          }
+        }
+        return upgradeState(box)
+      }),
+
+    /**
+     * The rest of the upgrade, in the background: encrypt, with `box`, the messages (empty file captions too)
+     * and file pieces stored unencrypted before encryption existed (only those the upgrade record covers),
+     * then mark the record done, so nothing unencrypted is accepted any more. Safe with two instances at once:
+     * a row is only written while it is still unencrypted and unchanged. On a file on this computer the run
+     * that finishes compacts the file (VACUUM), whatever it encrypted: deleted text and files also linger in
+     * its free space. Returns how many messages and pieces this run encrypted; null if there was nothing to do.
+     */
+    encryptStoredData: (box, { batch = 100 } = {}) =>
+      run(async () => {
+        const stored = await metaValue(UPGRADE_RECORD)
+        const record = stored == null ? null : readUpgradeRecord(box, String(stored))
+        if (!record || record.done) return null
+        if (upgradeExpired(record)) {
+          warnOnce('The upgrade of the messages stored before encryption did not finish in time; those still unencrypted are not accepted.')
+          return null
+        }
+        const counts = { messages: await encryptOldMessages(box, record.messages, batch), parts: await encryptOldParts(box, record.attachments) }
+        const left = await one(
+          `SELECT EXISTS (SELECT 1 FROM messages WHERE id <= ? AND enc = 0 AND deleted_at IS NULL) AS texts,
+                  EXISTS (SELECT 1 FROM attachment_parts WHERE attachment_id <= ? AND enc = 0) AS pieces`,
+          [record.messages, record.attachments],
+        )
+        // One of them changed meanwhile (an older version still running during a deploy edited it): next start.
+        if (Number(left.texts) || Number(left.pieces)) return counts
+        const done = await client.execute({
+          sql: 'UPDATE meta SET value = ? WHERE key = ? AND value = ?',
+          args: [signUpgradeRecord(box, { ...record, done: true }), UPGRADE_RECORD, stored],
+        })
+        upgradeSeen = { box, state: UPGRADED }
+        if (done.rowsAffected === 1 && !remote) await client.execute('VACUUM')
+        return counts
+      }),
 
     /** May viewerId see ownerId's applications right now? */
     canView: (viewerId, ownerId) =>

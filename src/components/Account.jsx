@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { USERNAME_CHANGES_PER_YEAR, nameProblem, normalizeName } from '../lib/username.js'
+import { sniffFileType } from '../lib/chat.js'
+import { AVATAR_TYPES, USERNAME_CHANGES_PER_YEAR, detailProblem, nameProblem, normalizeDetail, normalizeName } from '../lib/username.js'
+import { setTheme, useDeviceTheme, useTheme } from '../theme.js'
 import { Icon } from './Icon.jsx'
 import { LiveMessage } from './LiveMessage.jsx'
 import { ChangePasswordForm } from './Password.jsx'
@@ -8,12 +10,54 @@ import { UsernameField, at, useUsernameCheck } from './Username.jsx'
 
 const asList = (value) => (Array.isArray(value) ? value : [])
 
-/** Who is signed in (name, @username, email), with "Account" and "Sign out". */
+const THEME_OPTIONS = [
+  { value: 'light', label: 'Light', icon: 'sun' },
+  { value: 'dark', label: 'Dark', icon: 'moon' },
+  { value: 'auto', label: 'Automatic', icon: 'monitor', tip: "Automatic: follows your device's setting" },
+]
+
+/**
+ * Light, Dark or Automatic: three radio buttons drawn as one control, applied as soon as one is chosen.
+ * `compact` (the account menu) shows the icons only; each radio is still named, and has a tooltip.
+ */
+function ThemeChoice({ labelledBy, describedBy, compact = false }) {
+  const theme = useTheme()
+  const name = useId()
+  return (
+    <div
+      role="radiogroup"
+      className={compact ? 'theme-choice compact' : 'theme-choice'}
+      aria-labelledby={labelledBy}
+      aria-describedby={describedBy}
+    >
+      {THEME_OPTIONS.map(({ value, label, icon, tip }) => (
+        <label key={value} className="theme-option" title={compact ? tip || label : undefined}>
+          <input
+            type="radio"
+            className="theme-input"
+            name={name}
+            value={value}
+            checked={theme === value}
+            onChange={() => setTheme(value)}
+            aria-label={compact ? label : undefined}
+          />
+          <span className="theme-face">
+            <Icon name={icon} />
+            {!compact && label}
+          </span>
+        </label>
+      ))}
+    </div>
+  )
+}
+
+/** Who is signed in (name, @username, email), with "Account", the theme and "Sign out". */
 export function AccountMenu({ user, signingOut, onAccount, onSignOut }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
   const buttonRef = useRef(null)
   const menuId = useId()
+  const themeLabelId = useId()
   const onBlur = useDismiss(open, setOpen, rootRef, buttonRef)
   const shown = displayName(user) || user.email
 
@@ -55,6 +99,12 @@ export function AccountMenu({ user, signingOut, onAccount, onSignOut }) {
           <button type="button" className="menu-item" onClick={account}>
             <Icon name="user" /> Account
           </button>
+          <div className="theme-row">
+            <span id={themeLabelId} className="theme-row-label">
+              <Icon name="contrast" /> Theme
+            </span>
+            <ThemeChoice labelledBy={themeLabelId} compact />
+          </div>
           <button type="button" className="menu-item" onClick={signOut} disabled={signingOut}>
             <Icon name="logout" /> {signingOut ? 'Signing out…' : 'Sign out'}
           </button>
@@ -118,6 +168,266 @@ function NameSection({ name, onSave }) {
           {error}
         </span>
       )}
+      <LiveMessage message={message} />
+    </form>
+  )
+}
+
+// ---------- photo ----------
+const PHOTO_ACCEPT = 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp'
+const PHOTO_MAX = 5 * 1024 * 1024 // bytes of the file chosen; what is uploaded (a small JPEG) is far smaller
+const PHOTO_SIDE = 256 // px
+const JPEG_DATA_URL = 'data:image/jpeg;base64,'
+
+/** Why this file can't be a photo, or '' if it can. Its type is read from its first bytes, not its name. */
+async function photoProblem(file) {
+  if (file.size > PHOTO_MAX) return 'Choose a photo of at most 5 MB.'
+  const type = sniffFileType(new Uint8Array(await file.slice(0, 1024).arrayBuffer()))
+  return AVATAR_TYPES.includes(type) ? '' : 'Choose a JPG, PNG or WebP image.'
+}
+
+/**
+ * The photo cut to a centred square and scaled to 256×256, as a JPEG data URL. Drawing it on a canvas
+ * and encoding it again keeps only the picture: nothing else in the file (such as where it was taken).
+ */
+async function squarePhoto(file) {
+  const url = URL.createObjectURL(file)
+  try {
+    const img = new Image()
+    img.src = url
+    await img.decode() // the browser turns it upright (its EXIF orientation) as it decodes it
+    const side = Math.min(img.naturalWidth, img.naturalHeight)
+    if (!side) throw new Error('empty image')
+    const canvas = document.createElement('canvas')
+    canvas.width = PHOTO_SIDE
+    canvas.height = PHOTO_SIDE
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#ffffff' // JPEG has no transparency: see-through parts turn white rather than black
+    ctx.fillRect(0, 0, PHOTO_SIDE, PHOTO_SIDE)
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, PHOTO_SIDE, PHOTO_SIDE)
+    const jpeg = canvas.toDataURL('image/jpeg', 0.9)
+    if (!jpeg.startsWith(JPEG_DATA_URL)) throw new Error('no JPEG encoder') // browsers fall back to PNG
+    return jpeg
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+/** Your photo: choose one (cropped and scaled here, in the browser), check it, save it; or remove it. */
+function PhotoSection({ user, onSave }) {
+  const [draft, setDraft] = useState('') // the new photo (JPEG data URL), shown until it is saved or cancelled
+  const [busy, setBusy] = useState('') // 'reading' | 'saving' | 'removing'
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState(null)
+  const inputRef = useRef(null)
+  const chooseRef = useRef(null)
+  const saveRef = useRef(null)
+  const refocus = useRef(false)
+  const ids = { title: useId(), hint: useId() }
+  const hasPhoto = user.avatarVersion > 0
+
+  // The buttons swap between "choose" and "save or cancel", and "Remove photo" goes with the photo: carry
+  // on from the buttons now shown rather than lose focus with the one that was pressed.
+  useEffect(() => {
+    if (!refocus.current) return
+    refocus.current = false
+    ;(draft ? saveRef : chooseRef).current?.focus()
+  }, [draft, hasPhoto])
+
+  async function choose(file) {
+    if (!file) return
+    setError('')
+    setMessage(null)
+    setBusy('reading')
+    try {
+      const problem = await photoProblem(file)
+      if (problem) setError(problem)
+      else {
+        const photo = await squarePhoto(file)
+        refocus.current = true
+        setDraft(photo)
+      }
+    } catch {
+      setError("That image couldn't be read. Try another one.")
+    } finally {
+      setBusy('')
+    }
+  }
+
+  /** Saves the new photo, or removes the current one (photo: null); `done` says which happened. */
+  async function save(photo, done) {
+    setBusy(photo ? 'saving' : 'removing')
+    setError('')
+    setMessage(null)
+    try {
+      await onSave(photo)
+      refocus.current = true
+      setDraft('')
+      setMessage({ kind: 'success', text: done })
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const upload = () => save({ type: 'image/jpeg', data: draft.slice(JPEG_DATA_URL.length) }, 'Photo saved.')
+  function cancel() {
+    refocus.current = true
+    setDraft('')
+    setError('')
+  }
+  function remove() {
+    if (window.confirm('Remove your photo? The first letter of your name shows instead.')) save(null, 'Photo removed.')
+  }
+
+  const locked = Boolean(busy)
+  return (
+    <section className="account-section" aria-labelledby={ids.title}>
+      <h2 id={ids.title}>Photo</h2>
+      <div className="photo-row">
+        {draft ? <img className="avatar avatar-xl" src={draft} alt="Your new photo, not saved yet" /> : <Avatar person={user} className="avatar-xl" />}
+        <div className="photo-side">
+          <p id={ids.hint} className="muted intro">
+            {draft
+              ? 'This is how it will look. Save it to show it with your name.'
+              : "Shown with your name, to everyone who can see your name. A JPG, PNG or WebP image up to 5 MB; it's cut to a square, and nothing else in the file (such as where a photo was taken) is kept."}
+          </p>
+          <div className="btn-row">
+            {draft ? (
+              <>
+                <button ref={saveRef} type="button" className="btn btn-primary" onClick={upload} disabled={locked}>
+                  {busy === 'saving' ? 'Saving…' : 'Save photo'}
+                </button>
+                <button type="button" className="btn" onClick={cancel} disabled={locked}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <button ref={chooseRef} type="button" className="btn" onClick={() => inputRef.current?.click()} disabled={locked} aria-describedby={ids.hint}>
+                  <Icon name="upload" /> {busy === 'reading' ? 'Reading…' : hasPhoto ? 'Change photo' : 'Upload photo'}
+                </button>
+                {hasPhoto && (
+                  <button type="button" className="btn btn-ghost-danger" onClick={remove} disabled={locked}>
+                    {busy === 'removing' ? 'Removing…' : 'Remove photo'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+          <input
+            ref={inputRef}
+            type="file"
+            accept={PHOTO_ACCEPT}
+            hidden
+            onChange={(e) => {
+              choose(e.target.files?.[0])
+              e.target.value = '' // the same file can be chosen again
+            }}
+          />
+        </div>
+      </div>
+      {error && (
+        <p className="alert alert-error" role="alert">
+          {error}
+        </p>
+      )}
+      <LiveMessage message={message} />
+    </section>
+  )
+}
+
+// ---------- company, role and college ----------
+const DETAIL_FIELDS = [
+  { key: 'company', label: 'Company', autoComplete: 'organization' },
+  { key: 'jobTitle', label: 'Role', autoComplete: 'organization-title' },
+  { key: 'college', label: 'College', autoComplete: 'off' },
+]
+/** { field: why it can't be saved } by the rules the server applies too (lib/username.js), or null. */
+function detailProblems(values) {
+  const problems = DETAIL_FIELDS.map(({ key }) => [key, detailProblem(values[key])]).filter(([, problem]) => problem)
+  return problems.length ? Object.fromEntries(problems) : null
+}
+
+const detailValues = (from) => Object.fromEntries(DETAIL_FIELDS.map(({ key }) => [key, String(from?.[key] ?? '')]))
+
+/** Company, role and college: all optional, shown under your name. A refused one is explained at its field. */
+function DetailsSection({ user, onSave }) {
+  const [values, setValues] = useState(() => detailValues(user))
+  const [errors, setErrors] = useState({}) // field -> why it can't be saved
+  const [message, setMessage] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const inputs = useRef({})
+  const ids = { title: useId(), field: useId() }
+  const idOf = (key, part = 'input') => `${ids.field}-${key}-${part}`
+
+  function showErrors(problems) {
+    setErrors(problems)
+    inputs.current[DETAIL_FIELDS.find(({ key }) => problems[key])?.key]?.focus()
+  }
+
+  async function submit(e) {
+    e.preventDefault()
+    if (busy) return
+    const clean = Object.fromEntries(DETAIL_FIELDS.map(({ key }) => [key, normalizeDetail(values[key])]))
+    setMessage(null)
+    const problems = detailProblems(clean)
+    if (problems) return showErrors(problems)
+    setErrors({})
+    setBusy(true)
+    try {
+      setValues(detailValues(await onSave(clean)))
+      setMessage({ kind: 'success', text: 'Profile details saved.' })
+    } catch (err) {
+      const field = DETAIL_FIELDS.find(({ key }) => key === err.data?.field)?.key
+      if (field) showErrors({ [field]: err.message })
+      else setMessage({ kind: 'error', text: err.message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form className="account-section" onSubmit={submit} aria-labelledby={ids.title} noValidate>
+      <h2 id={ids.title}>Profile details</h2>
+      <p className="muted intro">All optional. Shown under your name, to everyone who can see your profile.</p>
+      <div className="details-grid">
+        {DETAIL_FIELDS.map(({ key, label, autoComplete }) => (
+          <div key={key} className="field">
+            <label className="field-label" htmlFor={idOf(key)}>
+              {label}
+            </label>
+            <input
+              id={idOf(key)}
+              ref={(el) => {
+                inputs.current[key] = el
+              }}
+              className="input"
+              value={values[key]}
+              onChange={(e) => {
+                const value = e.target.value
+                setValues((cur) => ({ ...cur, [key]: value }))
+                setErrors((cur) => (cur[key] ? { ...cur, [key]: '' } : cur))
+              }}
+              autoComplete={autoComplete}
+              aria-invalid={errors[key] ? true : undefined}
+              aria-describedby={errors[key] ? idOf(key, 'error') : undefined}
+            />
+            {errors[key] && (
+              <span id={idOf(key, 'error')} className="field-error">
+                {errors[key]}
+              </span>
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="btn-row">
+        <button type="submit" className="btn btn-primary" disabled={busy}>
+          {busy ? 'Saving…' : 'Save details'}
+        </button>
+      </div>
       <LiveMessage message={message} />
     </form>
   )
@@ -290,8 +600,85 @@ function PasswordSection({ onSubmit }) {
   )
 }
 
-/** Your account settings: name, username (a few changes a year), email and password. */
-export function AccountPage({ user, api, onChangeName, onChangeUsername, onChangePassword }) {
+/** "Show when I'm online": on by default; off hides your status, and you then don't see others' either. */
+function PresenceSection({ show, onChange }) {
+  const ids = { title: useId(), toggle: useId(), hint: useId() }
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function toggle(event) {
+    const next = event.target.checked
+    setBusy(true)
+    setError('')
+    try {
+      await onChange(next)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="account-section" aria-labelledby={ids.title}>
+      <h2 id={ids.title}>Online status</h2>
+      <div className="switch-row">
+        <input
+          id={ids.toggle}
+          type="checkbox"
+          role="switch"
+          className="switch"
+          checked={show}
+          onChange={toggle}
+          disabled={busy}
+          aria-describedby={ids.hint}
+        />
+        <div>
+          <label className="switch-label" htmlFor={ids.toggle}>
+            Show when I'm online
+          </label>
+          <p id={ids.hint} className="field-hint">
+            {show
+              ? "People you follow or who follow you can see when you're online, or when you were last active. Nobody else can."
+              : "Hidden. You also don't see when others are online: it works both ways."}
+          </p>
+        </div>
+      </div>
+      {error && (
+        <p className="alert alert-error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  )
+}
+
+/** Light, Dark or Automatic (as the device is set). Kept in this browser, not with the account. */
+function AppearanceSection() {
+  const theme = useTheme()
+  const device = useDeviceTheme()
+  const ids = { title: useId(), hint: useId() }
+  const hint =
+    theme === 'auto'
+      ? `Follows your device's setting, which is ${device} right now.`
+      : `Always ${theme}, whatever your device is set to.`
+  return (
+    <section className="account-section" aria-labelledby={ids.title}>
+      <h2 id={ids.title}>Appearance</h2>
+      <p className="muted intro">How ReferBuddy looks in this browser. It's saved here, not with your account.</p>
+      <ThemeChoice labelledBy={ids.title} describedBy={ids.hint} />
+      <p id={ids.hint} className="field-hint">
+        {hint}
+      </p>
+    </section>
+  )
+}
+
+/**
+ * Your account settings: name, photo, company / role / college, username (a few changes a year), email,
+ * online status, appearance (this browser's theme) and password.
+ */
+export function AccountPage({ user, api, onChangeName, onChangePhoto, onChangeDetails, onChangeUsername, onChangePassword, onChangePresence }) {
   const ids = { heading: useId(), email: useId() }
   return (
     <section className="card account-page" aria-labelledby={ids.heading}>
@@ -299,12 +686,17 @@ export function AccountPage({ user, api, onChangeName, onChangeUsername, onChang
         Your account
       </h1>
       <NameSection name={user.name} onSave={onChangeName} />
+      <PhotoSection user={user} onSave={onChangePhoto} />
+      <DetailsSection user={user} onSave={onChangeDetails} />
       <UsernameSection username={user.username} api={api} onSave={onChangeUsername} />
       <section className="account-section" aria-labelledby={ids.email}>
         <h2 id={ids.email}>Email</h2>
         <p className="account-value">{user.email}</p>
         <p className="muted intro">You sign in with it. People who follow you never see it.</p>
       </section>
+      {/* Shown once the server reports the setting (servers without online status leave it out). */}
+      {onChangePresence && typeof user.showPresence === 'boolean' && <PresenceSection show={user.showPresence} onChange={onChangePresence} />}
+      <AppearanceSection />
       <PasswordSection onSubmit={onChangePassword} />
     </section>
   )

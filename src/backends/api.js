@@ -1,4 +1,4 @@
-// Data lives on the Referwise server (SQLite). Contract used by useJobStore:
+// Data lives on the ReferBuddy server (SQLite). Contract used by useJobStore:
 //   subscribe(onData, onError) -> unsubscribe      onData({ revision, jobs, statuses })
 //   write({ upsert?, remove?, statuses? }) -> Promise
 import { applyChanges } from '../lib/changes.js'
@@ -35,7 +35,7 @@ export async function apiFetch(path, { method = 'GET', body, raw, binary = false
     })
   } catch (err) {
     if (signal?.aborted) throw err
-    throw new ApiError("Can't reach the Referwise server. Is it still running?", 0)
+    throw new ApiError("Can't reach the ReferBuddy server. Is it still running?", 0)
   }
   if (binary && res.ok) return res.arrayBuffer()
   const text = res.status === 204 ? '' : await res.text().catch(() => '')
@@ -47,7 +47,7 @@ export async function apiFetch(path, { method = 'GET', body, raw, binary = false
       // e.g. an HTML page from some other program listening on the same port
       throw new ApiError(
         res.ok
-          ? `Got an unexpected reply from ${window.location.host}. Another program may be using this port: make sure Referwise is running, or try http://127.0.0.1:${window.location.port || 80}.`
+          ? `Got an unexpected reply from ${window.location.host}. Another program may be using this port: make sure ReferBuddy is running, or try http://127.0.0.1:${window.location.port || 80}.`
           : `Request failed (${res.status}).`,
         res.status,
       )

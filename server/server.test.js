@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
@@ -12,7 +12,8 @@ import { createClient } from '@libsql/client'
 import express from 'express'
 import { createApp, createMisconfiguredApp, privateFileGuard } from './app.js'
 import { parseTrustProxy, pepperFingerprint, readEnvFile, tursoFromEnv } from './config.js'
-import { MIGRATIONS, migrationBatch, openDatabase } from './db.js'
+import { MIGRATIONS, UPGRADE_WINDOW_MS, migrationBatch, openDatabase, signUpgradeRecord } from './db.js'
+import { createMessageBox, messageKey, unseal } from './crypto.js'
 import { BloomFilter, createUsernameIndex } from './bloom.js'
 import { nameProblem, normalizeName } from '../src/lib/username.js'
 import { hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
@@ -21,7 +22,11 @@ import { jobsCsv } from '../src/lib/io.js'
 const ROOT = path.resolve(import.meta.dirname, '..')
 const PASSWORD = 'correct horse battery staple'
 const pepper = randomBytes(32)
+/** Encrypts and decrypts stored messages the way a server with `pepper` does. */
+const box = createMessageBox(pepper)
 const memoryDb = () => openDatabase({ url: ':memory:' })
+/** The profile details of someone who hasn't added any. */
+const noDetails = { avatarVersion: 0, company: '', jobTitle: '', college: '' }
 /** 'alice@example.com' -> 'Alice' */
 const nameFor = (email) => email.charAt(0).toUpperCase() + email.split('@')[0].slice(1)
 // Windows can keep a just-closed SQLite file locked for a moment; a leftover temp folder is harmless.
@@ -40,11 +45,12 @@ async function listen(app) {
   return { server, base: `http://127.0.0.1:${server.address().port}` }
 }
 
-/** A server plus independent browsers (cookie jars). */
+/** A server plus independent browsers (cookie jars; one can start with a session cookie from elsewhere). */
 async function startServer({ repo = memoryDb(), ...options } = {}) {
-  const { server, base } = await listen(createApp({ repo, getPepper: () => pepper, ...options }))
-  function browser() {
-    let cookie = ''
+  const app = createApp({ repo, getPepper: () => pepper, ...options })
+  const { server, base } = await listen(app)
+  function browser({ cookie: initialCookie = '' } = {}) {
+    let cookie = initialCookie
     const request = async (url, { method = 'GET', body, raw, headers = {} } = {}) => {
       const res = await fetch(base + url, {
         method,
@@ -67,8 +73,9 @@ async function startServer({ repo = memoryDb(), ...options } = {}) {
       del: (url) => request(url, { method: 'DELETE', body: {} }),
       bytes: async (url) => {
         const res = await fetch(base + url, { headers: cookie ? { Cookie: cookie } : {} })
-        return { status: res.status, buffer: Buffer.from(await res.arrayBuffer()) }
+        return { status: res.status, headers: res.headers, buffer: Buffer.from(await res.arrayBuffer()) }
       },
+      cookie: () => cookie,
       login: (email, password = PASSWORD) => request('/api/login', { method: 'POST', body: { email, password } }),
       signup: (email, password = PASSWORD, username = email.split('@')[0].toLowerCase(), name = nameFor(email)) =>
         request('/api/signup', { method: 'POST', body: { name, email, username, password } }),
@@ -86,7 +93,7 @@ async function startServer({ repo = memoryDb(), ...options } = {}) {
     b.id = (await b.get('/api/session')).json.user.id
     return b
   }
-  return { base, repo, browser, user, close: () => new Promise((resolve) => server.close(resolve)) }
+  return { base, repo, app, browser, user, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
 const job = (id, extra = {}) => ({
@@ -163,7 +170,7 @@ test('before any admin exists: setup is required; the private setup link creates
   assert.equal(ok.status, 200)
   assert.deepEqual(ok.json.user, {
     id: ok.json.user.id, email: 'owner@example.com', name: 'Site Owner', username: 'site_owner', role: 'admin', mustChangePassword: false,
-    createdAt: ok.json.user.createdAt,
+    createdAt: ok.json.user.createdAt, ...noDetails, showPresence: true,
   })
   assert.ok(Date.parse(ok.json.user.createdAt) > 0)
   assert.equal((await b.get('/api/data')).status, 200, 'signed in right away')
@@ -182,7 +189,7 @@ test('sign-up: creates a personal account with a unique username; duplicates, we
   assert.equal(res.status, 200)
   assert.deepEqual(res.json.user, {
     id: res.json.user.id, email: 'alice@example.com', name: 'Alice', username: 'alice.w', role: 'user', mustChangePassword: false,
-    createdAt: res.json.user.createdAt,
+    createdAt: res.json.user.createdAt, ...noDetails, showPresence: true,
   })
   assert.match(res.setCookie, /^jt_session=[A-Za-z0-9_-]{43}; Path=\/api; HttpOnly; SameSite=Strict; Max-Age=1209600$/)
   const sameEmail = await s.browser().signup('alice@example.com', PASSWORD, 'someone_else')
@@ -333,7 +340,7 @@ test('follows: one-way, read-only access after acceptance; unfollow and remove-f
   assert.equal((await a.post('/api/friends/request', { username: 'bob' })).json.state, 'following')
   const view = await a.get(`/api/friends/${b.id}/applications`)
   assert.equal(view.status, 200)
-  assert.deepEqual(view.json.owner, { userId: b.id, username: 'bob', name: 'Bob', followsYou: false })
+  assert.deepEqual(view.json.owner, { userId: b.id, username: 'bob', name: 'Bob', ...noDetails, followsYou: false })
   assert.equal(view.json.jobs.length, 2)
   const shared = view.json.jobs.find((j) => j.id === 'b1')
   assert.equal(shared.jobLink, 'https://acme.example/jobs/b1')
@@ -416,7 +423,7 @@ test('people search and profiles: name and username for anyone; applications unl
 
   const found = (await a.get('/api/people?q=bo')).json.people
   assert.deepEqual(found.map((p) => p.username), ['bob', 'bobby_c'])
-  assert.deepEqual(found[0], { userId: b.id, username: 'bob', name: 'Bob', following: 'no', blocked: false })
+  assert.deepEqual(found[0], { userId: b.id, username: 'bob', name: 'Bob', ...noDetails, following: 'no', blocked: false })
   assert.equal(JSON.stringify(found).includes('@example.com'), false, 'no emails in search results')
   assert.deepEqual((await a.get('/api/people?q=chen')).json.people.map((p) => p.username), ['bobby_c'], 'by name')
   assert.deepEqual((await a.get('/api/people?q=%40BOBBY')).json.people.map((p) => p.username), ['bobby_c'])
@@ -427,7 +434,7 @@ test('people search and profiles: name and username for anyone; applications unl
 
   const profile = await a.get('/api/people/bob')
   assert.deepEqual(profile.json, {
-    userId: b.id, username: 'bob', name: 'Bob', isYou: false, following: 'no', followsYou: false, requestedYou: false,
+    userId: b.id, username: 'bob', name: 'Bob', ...noDetails, presence: null, isYou: false, following: 'no', followsYou: false, requestedYou: false,
     blocked: false, canView: false, followerCount: 0, followingCount: 0,
   })
   assert.equal((await a.get(`/api/people/${b.id}`)).json.username, 'bob', 'by id too')
@@ -590,7 +597,9 @@ test('messages: only people connected by an accepted follow (either way) can cha
 
   // Opening the conversation marks it read.
   const open = (await b.get(`/api/chats/${a.id}`)).json
-  assert.deepEqual(open.person, { userId: a.id, username: 'alice', name: 'Alice' })
+  const { presence, ...person } = open.person
+  assert.deepEqual(person, { userId: a.id, username: 'alice', name: 'Alice', ...noDetails })
+  assert.equal(presence.online, true, 'connected, and both share their online status')
   assert.deepEqual([open.canMessage, open.hasMore, open.messages.map((m) => [m.fromMe, m.body])], [true, false, [[false, 'Hi Bob!\nHow are you?']]])
   assert.deepEqual((await b.get('/api/chats/unread')).json, { unread: 0 })
   assert.equal((await a.get(`/api/chats/${b.id}`)).json.seenUpTo, sent.json.message.id, 'alice can see bob read it')
@@ -780,6 +789,7 @@ function fakeFile(type, size) {
   const heads = {
     'image/png': [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
     'image/jpeg': [0xff, 0xd8, 0xff, 0xe0],
+    'image/webp': [...Buffer.from('RIFF'), 0, 0, 0, 0, ...Buffer.from('WEBPVP8 ')],
     'application/pdf': [...Buffer.from('%PDF-1.7')],
   }
   const buf = Buffer.alloc(size)
@@ -859,10 +869,10 @@ test('attachments: PDFs and images up to 5 MB travel in 1 MB pieces; only the tw
   assert.equal((await b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/7`)).status, 404)
   assert.deepEqual((await b.get('/api/chats')).json.chats[0].last.file, { name: '.._.._Screenshot 2026.png', type: 'image/png' })
 
-  // A file that isn't what it claims, or isn't finished, can't be sent.
+  // A file that isn't what it claims is refused when its first piece arrives (and thrown away); one that
+  // isn't finished can't be sent.
   const fake = await upload(a, b.id, { name: 'photo.png', type: 'image/png', data: Buffer.from('this is not a png at all') })
-  const refused = await a.post(`/api/chats/${b.id}`, { attachmentId: fake.json.attachmentId })
-  assert.deepEqual([refused.status, /isn't a real PDF or image/.test(refused.json.error)], [400, true])
+  assert.deepEqual([fake.status, /isn't a real PDF or image/.test(fake.json.error)], [400, true])
   const half = await a.post(`/api/chats/${b.id}/attachments`, { name: 'doc.pdf', type: 'application/pdf', size: 2 * 1024 * 1024 })
   const pdf = fakeFile('application/pdf', 2 * 1024 * 1024)
   await a.request(`/api/chats/${b.id}/attachments/${half.json.attachmentId}/parts/0`, { method: 'PUT', raw: pdf.subarray(0, 1024 * 1024), headers: { 'Content-Type': 'application/octet-stream' } })
@@ -1340,4 +1350,1283 @@ test('set-password command: creates the admin and the pepper; refuses a mismatch
   } finally {
     removeDir(dir)
   }
+})
+
+// ---------------------------------------------------------------- messages and files: races, expiry, syncing
+
+const MB = 1024 * 1024
+
+/** Alice and Bob, who may message each other (Alice follows Bob). */
+async function chatPair(s) {
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await a.post('/api/friends/request', { userId: b.id })
+  await b.post('/api/friends/respond', { userId: a.id, accept: true })
+  return [a, b]
+}
+
+const putPiece = (who, toId, id, i, data) =>
+  who.request(`/api/chats/${toId}/attachments/${id}/parts/${i}`, { method: 'PUT', raw: data, headers: { 'Content-Type': 'application/octet-stream' } })
+
+/** An upload's row whatever its age, or null once it is gone. */
+const uploadRow = (s, id) => s.repo.attachmentStatus(id, '')
+
+/** A copy of these bytes with a web page written over the start. */
+function asWebPage(bytes) {
+  const copy = Buffer.from(bytes)
+  copy.write('<!doctype html><script>alert(document.domain)</script>')
+  return copy
+}
+
+/**
+ * Make every libSQL call in this process take a few milliseconds each way, like a round trip to Turso, so
+ * parallel requests interleave between statements the way they do on Vercel. Undone when the test ends.
+ */
+function addLatency(t, ms = 3) {
+  const probe = createClient({ url: ':memory:' })
+  const proto = Object.getPrototypeOf(probe)
+  probe.close()
+  const originals = { execute: proto.execute, batch: proto.batch }
+  const pause = () => new Promise((resolve) => setTimeout(resolve, ms * (0.5 + Math.random())))
+  for (const name of Object.keys(originals)) {
+    proto[name] = async function (...args) {
+      await pause()
+      const result = await originals[name].apply(this, args)
+      await pause()
+      return result
+    }
+  }
+  t.after(() => Object.assign(proto, originals))
+}
+
+test('attachments: the type is checked as the first piece arrives and stored pieces never change, so the bytes checked are the bytes sent', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const png = fakeFile('image/png', 2 * MB + 100) // three pieces
+
+  // Sending a piece again (a retry) is fine, but the first copy is the one kept.
+  const id = (await upload(a, b.id, { name: 'photo.png', type: 'image/png', data: png })).json.attachmentId
+  assert.equal((await putPiece(a, b.id, id, 0, fakeFile('image/png', MB).fill(0x42, 8))).status, 200)
+  assert.equal((await putPiece(a, b.id, id, 1, Buffer.alloc(MB, 0x41))).status, 200)
+  assert.equal((await putPiece(a, b.id, id, 2, png.subarray(2 * MB, 2 * MB + 99))).status, 400, 'another size')
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: id })).status, 200)
+  const pieces = []
+  for (let i = 0; i < 3; i++) pieces.push((await b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/${i}`)).buffer)
+  assert.equal(Buffer.concat(pieces).equals(png), true, 'bob gets the pieces as they were first stored')
+
+  // A first piece that isn't the type the file claims is refused at once, even in place of a good one,
+  // and the upload is thrown away.
+  const swap = (await upload(a, b.id, { name: 'photo.png', type: 'image/png', data: png })).json.attachmentId
+  const refused = await putPiece(a, b.id, swap, 0, asWebPage(png.subarray(0, MB)))
+  assert.deepEqual([refused.status, /isn't a real PDF or image/.test(refused.json.error)], [400, true])
+  assert.equal(await uploadRow(s, swap), null)
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: swap })).status, 404)
+
+  // The race from the review: the first piece swapped while the file is being sent, with every database
+  // call a round trip away. Whichever lands first, a web page is never what gets sent.
+  addLatency(t)
+  const small = png.subarray(0, MB + 100) // two pieces: quicker rounds
+  for (let round = 0; round < 4; round++) {
+    const race = (await upload(a, b.id, { name: 'race.png', type: 'image/png', data: small })).json.attachmentId
+    const [sent, swapped] = await Promise.all([
+      a.post(`/api/chats/${b.id}`, { attachmentId: race }),
+      new Promise((resolve) => setTimeout(resolve, round * 4)).then(() => putPiece(a, b.id, race, 0, asWebPage(png.subarray(0, MB)))),
+    ])
+    assert.notEqual(swapped.status, 200, `round ${round}: the swap is refused`)
+    assert.ok([200, 404].includes(sent.status), `round ${round}: ${sent.status}`)
+    if (sent.status !== 200) continue // the swap came first, and threw the upload away
+    const first = await b.bytes(`/api/chats/${a.id}/attachments/${race}/parts/0`)
+    assert.equal(first.buffer.equals(png.subarray(0, MB)), true, `round ${round}: the checked bytes were sent`)
+  }
+})
+
+test('attachments: an upload that is refused or abandoned stops counting against the quota at once', async (t) => {
+  const s = await startServer({ attachmentQuota: 6 * MB, limits: { attach: { windowMs: 60_000, max: 100 } } })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const start = (size, type = 'application/pdf') => a.post(`/api/chats/${b.id}/attachments`, { name: 'file', type, size })
+
+  // Twenty tries with a 5 MB "PNG" that isn't one: each is refused at its first piece and thrown away...
+  for (let i = 0; i < 20; i++) {
+    const fake = await start(5 * MB, 'image/png')
+    assert.equal(fake.status, 200, `try ${i}`)
+    assert.equal((await putPiece(a, b.id, fake.json.attachmentId, 0, Buffer.alloc(MB, 0x78))).status, 400)
+  }
+  // ...as is a file whose type only fails when it is sent (its first piece stored behind the server's back).
+  const sneaky = (await start(1000, 'image/png')).json.attachmentId
+  const behindTheBack = { uploader: a.id, recipient: b.id, id: sneaky, part: 0, data: Buffer.alloc(1000, 0x78), staleBefore: '', box }
+  assert.equal(await s.repo.storeAttachmentPart(behindTheBack), 'stored')
+  const refused = await a.post(`/api/chats/${b.id}`, { attachmentId: sneaky })
+  assert.deepEqual([refused.status, /isn't a real PDF or image/.test(refused.json.error)], [400, true])
+  assert.equal(await uploadRow(s, sneaky), null)
+
+  // An upload abandoned halfway (say, a dropped connection) counts until it is thrown away, and its
+  // uploader can do that at once.
+  const pdf = fakeFile('application/pdf', 5 * MB)
+  const half = (await start(5 * MB)).json.attachmentId
+  assert.equal((await putPiece(a, b.id, half, 0, pdf.subarray(0, MB))).status, 200)
+  const full = await start(5 * MB)
+  assert.equal(full.status, 413)
+  assert.equal(full.json.error, "Your files can take up 6 MB in all, and 5 MB is in use (5 MB of it by uploads that weren't sent, freed within a day). Delete some files you've sent (for everyone) to make room.")
+  assert.equal((await b.del(`/api/chats/${a.id}/attachments/${half}`)).status, 404, "not bob's to throw away")
+  assert.equal((await a.del(`/api/chats/${a.id}/attachments/${half}`)).status, 404, 'not to that person')
+  assert.deepEqual((await a.del(`/api/chats/${b.id}/attachments/${half}`)).json, { ok: true })
+  assert.equal(await uploadRow(s, half), null, 'pieces and all')
+  assert.equal((await a.del(`/api/chats/${b.id}/attachments/${half}`)).status, 404, 'only once')
+  const again = await upload(a, b.id, { name: 'cv.pdf', type: 'application/pdf', data: pdf })
+  assert.equal(again.status, 200, 'the space is free at once')
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: again.json.attachmentId })).status, 200)
+  assert.equal((await a.del(`/api/chats/${b.id}/attachments/${again.json.attachmentId}`)).status, 404, 'a sent file is not an upload to throw away')
+  assert.notEqual(await uploadRow(s, again.json.attachmentId), null)
+})
+
+test('attachments: an upload not sent within a day has expired, even if nobody starts another one', async (t) => {
+  let clock = Date.parse('2026-11-20T10:00:00.000Z')
+  const s = await startServer({ now: () => clock })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const HOUR = 60 * 60 * 1000
+  const png = fakeFile('image/png', MB + 10) // two pieces
+
+  const slow = (await a.post(`/api/chats/${b.id}/attachments`, { name: 'slow.png', type: 'image/png', size: png.length })).json.attachmentId
+  assert.equal((await putPiece(a, b.id, slow, 0, png.subarray(0, MB))).status, 200)
+  const done = (await upload(a, b.id, { name: 'done.png', type: 'image/png', data: png })).json.attachmentId
+  clock += 23 * HOUR
+  assert.equal((await putPiece(a, b.id, slow, 1, png.subarray(MB))).status, 200, 'still within the day')
+  clock += 2 * HOUR
+  assert.notEqual(await uploadRow(s, done), null, 'still stored: nothing has cleared it away yet')
+  for (const res of [
+    await putPiece(a, b.id, slow, 1, png.subarray(MB)),
+    await a.post(`/api/chats/${b.id}`, { attachmentId: slow }),
+    await a.post(`/api/chats/${b.id}`, { attachmentId: done }),
+  ]) {
+    assert.deepEqual([res.status, res.json.error], [404, 'That upload is not available any more. Attach the file again.'])
+  }
+  // The next upload anyone starts clears expired ones away.
+  assert.equal((await a.post(`/api/chats/${b.id}/attachments`, { name: 'new.png', type: 'image/png', size: 10 })).status, 200)
+  assert.deepEqual([await uploadRow(s, slow), await uploadRow(s, done)], [null, null])
+})
+
+test('attachments: the quota holds when many uploads start at once', async (t) => {
+  const s = await startServer({ attachmentQuota: 10 * MB })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  addLatency(t)
+  const starts = await Promise.all(
+    Array.from({ length: 8 }, (_, i) => a.post(`/api/chats/${b.id}/attachments`, { name: `f${i}.pdf`, type: 'application/pdf', size: 5 * MB })),
+  )
+  assert.deepEqual(starts.map((r) => r.status).sort(), [200, 200, 413, 413, 413, 413, 413, 413], 'room for exactly two')
+  const over = starts.find((r) => r.status === 413).json
+  assert.deepEqual([over.used, over.quota], [10 * MB, 10 * MB])
+})
+
+test('messages: ?since= sends changes in version order, 200 at a time, until all of them have arrived', async (t) => {
+  const s = await startServer({ limits: { chat: { windowMs: 60_000, max: 1000 } } })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const opened = (await b.get(`/api/chats/${a.id}`)).json // Bob's laptop; then its tab stays hidden for a while
+  const sent = []
+  for (let i = 1; i <= 250; i++) sent.push((await a.post(`/api/chats/${b.id}`, { body: `m${i}` })).json.message)
+  assert.equal((await b.request(`/api/chats/${a.id}/messages/${sent[4].id}?for=me`, { method: 'DELETE' })).status, 200) // on his phone
+  assert.equal((await a.request(`/api/chats/${b.id}/messages/${sent[0].id}`, { method: 'PATCH', body: { body: 'm1, edited' } })).status, 200)
+
+  // The laptop wakes up and polls until nothing more is waiting, as the browser does.
+  let view = opened.messages
+  let cursor = opened.version
+  const pages = []
+  for (let more = true; more; ) {
+    const page = (await b.get(`/api/chats/${a.id}?since=${cursor}`)).json
+    const versions = page.messages.map((m) => m.version)
+    assert.deepEqual(versions, [...versions].sort((x, y) => x - y), 'in version order')
+    if (page.more) assert.equal(page.version, versions.at(-1), 'a cut page resumes right after its last change')
+    pages.push([page.messages.length, page.more, page.hasMore, page.hidden])
+    const hidden = new Set(page.hidden)
+    view = [...new Map([...view, ...page.messages].map((m) => [m.id, m])).values()].filter((m) => !hidden.has(m.id))
+    cursor = page.version
+    more = page.more
+  }
+  assert.deepEqual(pages, [[200, true, false, []], [49, false, false, [sent[4].id]]])
+  const expected = sent.filter((m) => m !== sent[4]).map((m) => (m === sent[0] ? 'm1, edited' : m.body))
+  assert.deepEqual(view.sort((x, y) => x.id - y.id).map((m) => m.body), expected, 'every change arrived, the hidden one went')
+  assert.deepEqual((await b.get(`/api/chats/${a.id}?since=${cursor}`)).json.messages, [], 'and nothing is left')
+})
+
+test('messages: a poll reads only what changed, through indexes, never the whole conversation', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const first = (await a.post(`/api/chats/${b.id}`, { body: 'hello' })).json.message
+  await b.post(`/api/chats/${a.id}`, { body: 'hi' })
+  await b.request(`/api/chats/${a.id}/messages/${first.id}?for=me`, { method: 'DELETE' })
+  const opened = (await b.get(`/api/chats/${a.id}`)).json
+
+  // Record the statements of one poll, then ask SQLite how it runs each of them.
+  const probe = createClient({ url: ':memory:' })
+  const proto = Object.getPrototypeOf(probe)
+  probe.close()
+  const batch = proto.batch
+  const recorded = []
+  proto.batch = async function (statements, mode) {
+    recorded.push({ client: this, statements })
+    return batch.call(this, statements, mode)
+  }
+  try {
+    assert.equal((await b.get(`/api/chats/${a.id}?since=${opened.version}`)).status, 200)
+  } finally {
+    proto.batch = batch
+  }
+  const poll = recorded.find((r) => r.statements.some((x) => /m\.version > \?/.test(x.sql ?? x)))
+  assert.ok(poll, 'the poll is one batch')
+  const steps = []
+  for (const statement of poll.statements) {
+    const { sql, args = [] } = typeof statement === 'string' ? { sql: statement } : statement
+    const plan = (await poll.client.execute({ sql: `EXPLAIN QUERY PLAN ${sql}`, args })).rows.map((r) => String(r.detail))
+    for (const step of plan) assert.ok(!step.startsWith('SCAN ') || step === 'SCAN CONSTANT ROW', `${step}\nin: ${sql}`)
+    steps.push(...plan)
+  }
+  const plans = steps.join('\n')
+  assert.match(plans, /messages_unread_pair \(recipient_id=\? AND sender_id=\?\)/, 'marking as read')
+  assert.match(plans, /messages_pair_version \(sender_id=\? AND recipient_id=\? AND version>\?\)/, 'the changes')
+  assert.match(plans, /COVERING INDEX messages_pair_version \(sender_id=\? AND recipient_id=\?\)/, 'the cursor')
+  assert.match(plans, /message_hides_chat \(user_id=\? AND other_id=\? AND version>\?\)/, 'deletes for me')
+})
+
+test('messages: "delete for me" reaches your other tabs and devices through ?since=, and never the other person', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const one = (await a.post(`/api/chats/${b.id}`, { body: 'my new address is 12 Elm St' })).json.message
+  const two = (await a.post(`/api/chats/${b.id}`, { body: 'see you there' })).json.message
+  const laptop = (await b.get(`/api/chats/${a.id}`)).json
+  assert.deepEqual([laptop.more, laptop.hidden], [false, []])
+  const alice = (await a.get(`/api/chats/${b.id}`)).json
+
+  // Bob deletes "one" for himself on his phone; his laptop hears of it, once.
+  assert.equal((await b.request(`/api/chats/${a.id}/messages/${one.id}?for=me`, { method: 'DELETE' })).status, 200)
+  const poll = (await b.get(`/api/chats/${a.id}?since=${laptop.version}`)).json
+  assert.deepEqual([poll.messages, poll.hidden, poll.more, poll.hasMore], [[], [one.id], false, false])
+  assert.ok(poll.version > laptop.version)
+  const again = (await b.get(`/api/chats/${a.id}?since=${poll.version}`)).json
+  assert.deepEqual([again.messages, again.hidden, again.version], [[], [], poll.version], 'once')
+
+  // Alice learns nothing of it: her cursor doesn't even move.
+  const alicePoll = (await a.get(`/api/chats/${b.id}?since=${alice.version}`)).json
+  assert.deepEqual([alicePoll.messages, alicePoll.hidden, alicePoll.version], [[], [], alice.version])
+
+  // Hides and message changes share one counter, so a change made after the hide is never skipped.
+  const three = (await a.post(`/api/chats/${b.id}`, { body: 'bring snacks' })).json.message
+  assert.ok(three.version > poll.version)
+  assert.deepEqual((await b.get(`/api/chats/${a.id}?since=${poll.version}`)).json.messages.map((m) => m.body), ['bring snacks'])
+
+  // A tab whose poll was answered just before the hide (and so put "one" back on screen) learns of it
+  // with its next poll, because its cursor is older than the hide.
+  const late = (await b.get(`/api/chats/${a.id}?since=${laptop.version}`)).json
+  assert.deepEqual([late.messages.map((m) => m.id), late.hidden], [[three.id], [one.id]])
+
+  // A fresh load starts from the same cursor, with nothing hidden to report.
+  const load = (await b.get(`/api/chats/${a.id}`)).json
+  assert.deepEqual([load.messages.map((m) => m.id), load.more, load.hidden, load.version], [[two.id, three.id], false, [], late.version])
+})
+
+test('files: one nobody can see any more is deleted; the files you sent can always be listed and deleted', async (t) => {
+  const s = await startServer({ attachmentQuota: 10 * MB })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const sendPdf = async (from, to, name, size) => {
+    const up = await upload(from, to.id, { name, type: 'application/pdf', data: fakeFile('application/pdf', size) })
+    return (await from.post(`/api/chats/${to.id}`, { attachmentId: up.json.attachmentId })).json.message
+  }
+  const one = await sendPdf(a, b, 'one.pdf', 4 * MB)
+  const two = await sendPdf(a, b, 'two.pdf', 4 * MB)
+  const list = (await a.get('/api/chats/files')).json
+  const bob = { userId: b.id, username: 'bob', name: 'Bob', ...noDetails }
+  assert.deepEqual(
+    list.files.map((f) => [f.attachmentId, f.messageId, f.name, f.type, f.size, f.to]),
+    [
+      [two.attachment.id, two.id, 'two.pdf', 'application/pdf', 4 * MB, bob],
+      [one.attachment.id, one.id, 'one.pdf', 'application/pdf', 4 * MB, bob],
+    ],
+    'newest first',
+  )
+  assert.ok(list.files.every((f) => Date.parse(f.sentAt) > 0))
+  assert.deepEqual([list.used, list.quota], [8 * MB, 10 * MB])
+  assert.deepEqual((await b.get('/api/chats/files')).json.files, [], 'only the files you sent')
+
+  // Bob deletes "one" for himself: Alice can still see it, so it stays. Then Alice clears the chat: now
+  // neither of them can see "one", so it is deleted and her space comes back. Bob still sees "two".
+  await b.request(`/api/chats/${a.id}/messages/${one.id}?for=me`, { method: 'DELETE' })
+  assert.equal((await a.bytes(`/api/chats/${b.id}/attachments/${one.attachment.id}/parts/0`)).status, 200)
+  await a.post(`/api/chats/${b.id}/clear`)
+  assert.equal(await uploadRow(s, one.attachment.id), null, 'nobody can see "one": deleted')
+  assert.notEqual(await uploadRow(s, two.attachment.id), null)
+  const cleared = (await a.get('/api/chats/files')).json
+  assert.deepEqual([cleared.files.map((f) => f.name), cleared.used], [['two.pdf'], 4 * MB], 'listed though her chat no longer shows it')
+
+  // Both deleting a message for themselves deletes its file too.
+  const three = await sendPdf(b, a, 'three.pdf', MB)
+  await a.request(`/api/chats/${b.id}/messages/${three.id}?for=me`, { method: 'DELETE' })
+  assert.notEqual(await uploadRow(s, three.attachment.id), null)
+  await b.request(`/api/chats/${a.id}/messages/${three.id}?for=me`, { method: 'DELETE' })
+  assert.equal(await uploadRow(s, three.attachment.id), null)
+
+  // Alice can't reach "two" from her chat any more, but her list deletes it, for both of them.
+  const bobBefore = (await b.get(`/api/chats/${a.id}`)).json
+  assert.deepEqual((await a.del(`/api/chats/files/${two.attachment.id}`)).json, { ok: true, messageId: two.id })
+  assert.equal(await uploadRow(s, two.attachment.id), null)
+  const changes = (await b.get(`/api/chats/${a.id}?since=${bobBefore.version}`)).json.messages
+  assert.deepEqual(changes.map((m) => [m.id, m.deleted, m.body, m.attachment]), [[two.id, true, '', null]], 'bob gets a tombstone')
+  assert.deepEqual((await a.get('/api/chats/files')).json, { files: [], used: 0, quota: 10 * MB })
+  assert.equal((await a.del(`/api/chats/files/${two.attachment.id}`)).status, 404, 'already deleted')
+  const unsent = await a.post(`/api/chats/${b.id}/attachments`, { name: 'x.pdf', type: 'application/pdf', size: 10 })
+  assert.equal((await a.del(`/api/chats/files/${unsent.json.attachmentId}`)).status, 404, 'an upload not sent is no sent file')
+  assert.equal((await a.del('/api/chats/files/999999')).status, 404)
+
+  // A block deletes nothing (it can be undone), and doesn't stop you deleting your own files.
+  const four = await sendPdf(a, b, 'four.pdf', MB)
+  await b.post('/api/friends/block', { userId: a.id })
+  assert.notEqual(await uploadRow(s, four.attachment.id), null)
+  assert.deepEqual((await a.get('/api/chats/files')).json.files.map((f) => f.to), [{ userId: b.id, username: '', name: '', ...noDetails }], "bob's profile doesn't exist for her")
+  assert.equal((await b.del(`/api/chats/files/${four.attachment.id}`)).status, 404, "not bob's file")
+  assert.deepEqual((await a.del(`/api/chats/files/${four.attachment.id}`)).json, { ok: true, messageId: four.id })
+  await b.post('/api/friends/unblock', { userId: a.id })
+  assert.equal((await b.get(`/api/chats/${a.id}`)).json.messages.find((m) => m.id === four.id).deleted, true)
+})
+
+test('migration 9: a database at version 8 keeps its chats; old hides get version 0; files nobody can see are deleted', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'job-tracker-migrate-'))
+  try {
+    const file = path.join(dir, 'job-tracker.db')
+    const url = pathToFileURL(file).href
+    const raw = createClient({ url })
+    await raw.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+    for (const statements of MIGRATIONS.slice(0, 8)) await raw.batch(statements, 'write')
+    const at = '2026-11-19T10:00:00.000Z'
+    await raw.batch(
+      [
+        "INSERT INTO meta (key, value) VALUES ('schemaVersion', '8')",
+        `INSERT INTO users (id, email, password_hash, created_at, username, name) VALUES
+           (1, 'a@example.com', 'x', '${at}', 'alice', 'Alice'), (2, 'b@example.com', 'x', '${at}', 'bob', 'Bob')`,
+        `INSERT INTO connections (viewer_id, owner_id, status, created_at) VALUES (1, 2, 'accepted', '${at}')`,
+        // Message 1: a file Bob hid and Alice cleared. Message 2: a file only Alice cleared. Message 3: a reply.
+        `INSERT INTO attachments (id, uploader_id, recipient_id, name, type, size, parts, created_at, sent_at) VALUES
+           (1, 1, 2, 'gone.pdf', 'application/pdf', 6, 1, '${at}', '${at}'), (2, 1, 2, 'kept.pdf', 'application/pdf', 6, 1, '${at}', '${at}')`,
+        "INSERT INTO attachment_parts (attachment_id, part, data) VALUES (1, 0, X'255044462D31'), (2, 0, X'255044462D32')",
+        `INSERT INTO messages (id, sender_id, recipient_id, body, created_at, version, attachment_id) VALUES
+           (1, 1, 2, '', '${at}', 1, 1), (2, 1, 2, 'see this', '${at}', 2, 2), (3, 2, 1, 'thanks', '${at}', 3, NULL)`,
+        'INSERT INTO message_hides (user_id, message_id) VALUES (2, 1)',
+        'INSERT INTO chat_clears (user_id, other_id, up_to) VALUES (1, 2, 2)',
+      ],
+      'write',
+    )
+    raw.close()
+
+    // Two servers starting at the same moment: one migrates, the other copes.
+    const r1 = openDatabase({ url, file })
+    const r2 = openDatabase({ url, file })
+    await Promise.all([r1.init(), r2.init()])
+    const check = createClient({ url })
+    const rows = async (sql) => (await check.execute(sql)).rows.map((r) => Object.values(r))
+    assert.deepEqual(await rows("SELECT value FROM meta WHERE key = 'schemaVersion'"), [[String(MIGRATIONS.length)]])
+    const indexes = (await rows("SELECT name FROM sqlite_master WHERE type = 'index'")).flat()
+    // (migration 10 replaced message_hides_user with message_hides_chat)
+    for (const name of ['messages_pair_version', 'messages_unread_pair', 'message_hides_version', 'message_hides_chat', 'attachments_unsent']) {
+      assert.ok(indexes.includes(name), name)
+    }
+    assert.deepEqual(await rows('SELECT user_id, message_id, version FROM message_hides'), [[2, 1, 0]])
+    assert.deepEqual(await rows('SELECT id, attachment_id FROM messages ORDER BY id'), [[1, null], [2, 2], [3, null]], 'nobody could see file 1')
+    assert.deepEqual(await rows('SELECT id FROM attachments'), [[2]])
+    assert.deepEqual(await rows('SELECT attachment_id FROM attachment_parts'), [[2]])
+    check.close()
+
+    // Bob still has the file Alice cleared, and the chat goes on: a hide takes the next version. (The app's
+    // upgrade record lets these messages from before encryption be read until they're encrypted.)
+    await r1.prepareUpgrade(box)
+    const bob = await r1.readConversation(2, 1, { box, at })
+    assert.deepEqual([bob.messages.map((m) => [m.id, m.attachment?.name ?? null]), bob.version], [[[2, 'kept.pdf'], [3, null]], 3])
+    assert.equal(await r1.hideMessage(2, 1, 3, at), true)
+    const poll = await r2.readConversation(2, 1, { box, since: 3, at })
+    assert.deepEqual([poll.messages, poll.hidden, poll.version], [[], [3], 4])
+    assert.equal((await r2.sendMessage(1, 2, 'one more', at, { box })).version, 5)
+    r1.close()
+    r2.close()
+  } finally {
+    removeDir(dir)
+  }
+})
+
+// ---------------------------------------------------------------- encryption at rest
+
+/** A database in a file of its own (for raw SQL and a look at the file's bytes), closed and removed after the test. */
+function fileDatabase(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'job-tracker-enc-'))
+  const file = path.join(dir, 'job-tracker.db')
+  const url = pathToFileURL(file).href
+  const opened = []
+  const keep = (client) => {
+    opened.push(client)
+    return client
+  }
+  t.after(() => {
+    for (const client of opened) client.close()
+    removeDir(dir)
+  })
+  return { file, url, open: () => keep(openDatabase({ url, file })), raw: () => keep(createClient({ url })) }
+}
+
+/** The session cookie of user `id` in a database made by versionNineDatabase. */
+const legacyToken = (id) => `session-made-before-migration-10-for-user-${id}`
+const legacyCookie = (id) => `jt_session=${legacyToken(id)}`
+
+/**
+ * Fill `db` with a database at schema version 9, as it was before migration 10: Alice (1) follows Bob (2)
+ * and Carol (3); plain-text messages, a deleted one, a two-piece file and two "delete for me" hides; a
+ * session for each of them (legacyCookie). With `fingerprint`, the pepper's fingerprint is stored, as it
+ * is once the admin has signed in. Returns the texts and the file's bytes.
+ */
+async function versionNineDatabase(db, { fingerprint = true } = {}) {
+  const raw = createClient({ url: db.url })
+  await raw.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+  for (const statements of MIGRATIONS.slice(0, 9)) await raw.batch(statements, 'write')
+  const at = '2026-11-19T10:00:00.000Z'
+  const texts = ['Legacy hello from Alice', 'Legacy reply from Bob', 'Legacy note to Carol']
+  const file = fakeFile('image/png', MB + 100)
+  await raw.batch(
+    [
+      "INSERT INTO meta (key, value) VALUES ('schemaVersion', '9')",
+      ...(fingerprint ? [{ sql: "INSERT INTO meta (key, value) VALUES ('setting:pepperFingerprint', ?)", args: [pepperFingerprint(pepper)] }] : []),
+      `INSERT INTO users (id, email, password_hash, created_at, username, name) VALUES
+         (1, 'a@example.com', 'x', '${at}', 'alice', 'Alice'), (2, 'b@example.com', 'x', '${at}', 'bob', 'Bob'),
+         (3, 'c@example.com', 'x', '${at}', 'carol', 'Carol')`,
+      `INSERT INTO connections (viewer_id, owner_id, status, created_at) VALUES (1, 2, 'accepted', '${at}'), (1, 3, 'accepted', '${at}')`,
+      ...[1, 2, 3].map((id) => ({
+        sql: 'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, 0, ?)',
+        args: [createHash('sha256').update(legacyToken(id)).digest('hex'), id, Date.parse('2100-01-01')],
+      })),
+      `INSERT INTO attachments (id, uploader_id, recipient_id, name, type, size, parts, created_at, sent_at)
+         VALUES (1, 1, 2, 'old.png', 'image/png', ${file.length}, 2, '${at}', '${at}')`,
+      {
+        sql: 'INSERT INTO attachment_parts (attachment_id, part, data) VALUES (1, 0, ?), (1, 1, ?)',
+        args: [new Uint8Array(file.subarray(0, MB)), new Uint8Array(file.subarray(MB))],
+      },
+      {
+        sql: `INSERT INTO messages (id, sender_id, recipient_id, body, created_at, version, attachment_id, deleted_at) VALUES
+                (1, 1, 2, ?, '${at}', 1, NULL, NULL), (2, 2, 1, ?, '${at}', 2, NULL, NULL), (3, 1, 2, '', '${at}', 3, 1, NULL),
+                (4, 1, 3, ?, '${at}', 4, NULL, NULL), (5, 2, 1, '', '${at}', 5, NULL, '${at}')`,
+        args: texts,
+      },
+      // Alice deleted Bob's reply for herself; Carol deleted Alice's note for herself.
+      'INSERT INTO message_hides (user_id, message_id, version) VALUES (1, 2, 6), (3, 4, 7)',
+    ],
+    'write',
+  )
+  raw.close()
+  return { texts, file }
+}
+
+test('encryption at rest: the database holds no readable message text or file bytes, and both read back exactly', async (t) => {
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open() })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const words = ['Zanzibar Lane 7781', 'Quillfeather Cafe', 'Marigold Bistro', 'Elderberry Court']
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: `Meet me at ${words[0]}` })).status, 200)
+  const reply = (await b.post(`/api/chats/${a.id}`, { body: `Ok, see you at ${words[1]}` })).json.message
+  const edit = await b.request(`/api/chats/${a.id}/messages/${reply.id}`, { method: 'PATCH', body: { body: `Ok, see you at ${words[2]}` } })
+  assert.equal(edit.json.message.body, `Ok, see you at ${words[2]}`)
+  const png = fakeFile('image/png', MB + 4096) // two pieces
+  const scan = (await upload(a, b.id, { name: 'scan.png', type: 'image/png', data: png })).json.attachmentId
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: `The scan, from ${words[3]}`, attachmentId: scan })).status, 200)
+  const bare = (await upload(a, b.id, { name: 'again.png', type: 'image/png', data: png.subarray(0, 5000) })).json.attachmentId
+  assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: bare })).status, 200)
+
+  // Bob reads it all as it was written: the texts, the edit, the caption, and the file byte for byte.
+  const view = (await b.get(`/api/chats/${a.id}`)).json.messages
+  assert.deepEqual(view.map((m) => [m.body, m.unverified ?? false]), [
+    [`Meet me at ${words[0]}`, false], [`Ok, see you at ${words[2]}`, false], [`The scan, from ${words[3]}`, false], ['', false],
+  ])
+  const pieces = []
+  for (let i = 0; i < 2; i++) pieces.push((await b.bytes(`/api/chats/${a.id}/attachments/${scan}/parts/${i}`)).buffer)
+  assert.equal(Buffer.concat(pieces).equals(png), true, 'byte for byte')
+
+  // In the database every text and piece is encrypted (a file without a caption too: its empty caption is
+  // sealed, so the row is vouched for), and each piece is 28 bytes longer: its random IV and its tag.
+  const raw = db.raw()
+  const stored = (await raw.execute('SELECT id, sender_id, recipient_id, created_at, attachment_id, body, enc FROM messages ORDER BY id')).rows
+  assert.deepEqual(stored.map((r) => [Number(r.enc), String(r.body) === '']), [[1, false], [1, false], [1, false], [1, false]])
+  // Each is sealed with its own row: msg:v1:<id>:<sender>:<recipient>:<time>:<file id or nothing>.
+  const key = messageKey(pepper)
+  const opened = stored.map((r) => {
+    const aad = `msg:v1:${r.id}:${r.sender_id}:${r.recipient_id}:${r.created_at}:${r.attachment_id ?? ''}`
+    return unseal(key, Buffer.from(String(r.body), 'base64'), aad)?.toString('utf8')
+  })
+  assert.deepEqual(opened, [`Meet me at ${words[0]}`, `Ok, see you at ${words[2]}`, `The scan, from ${words[3]}`, ''])
+  const parts = (await raw.execute({ sql: 'SELECT part, data, enc, length(data) AS n FROM attachment_parts WHERE attachment_id = ? ORDER BY part', args: [scan] })).rows
+  assert.deepEqual(parts.map((r) => [Number(r.enc), Number(r.n)]), [[1, MB + 28], [1, 4096 + 28]])
+  // and each piece with its file, the file's two people and its place: part:v1:<file>:<sender>:<recipient>:<part>.
+  const piecesOpened = parts.map((r) => unseal(key, Buffer.from(r.data), `part:v1:${scan}:${a.id}:${b.id}:${r.part}`))
+  assert.equal(Buffer.concat(piecesOpened).equals(png), true)
+  // Nothing readable anywhere in the file: no word of any message (not even the one edited away), no run of the file.
+  const bytes = readFileSync(db.file)
+  for (const word of words) assert.equal(bytes.includes(Buffer.from(word)), false, word)
+  for (const at of [0, 100_000, MB + 1000]) assert.equal(bytes.includes(png.subarray(at, at + 64)), false, `the file's bytes at ${at}`)
+})
+
+test('encryption at rest: a text or file piece changed in the database, or moved to another conversation or file, fails verification', async (t) => {
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open() })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com')
+  await a.post('/api/friends/request', { userId: c.id })
+  await c.post('/api/friends/respond', { userId: a.id, accept: true })
+  const send = async (from, to, body) => (await from.post(`/api/chats/${to.id}`, { body })).json.message
+  const pay = await send(a, b, 'Pay the deposit to account 1111')
+  const meet = await send(a, b, 'Meet at noon')
+  const moved = await send(a, b, 'Only for Bob')
+  const kept = await send(a, b, 'This one is untouched')
+  const toCarol = await send(a, c, 'For Carol only')
+  const sendFile = async () => {
+    const id = (await upload(a, b.id, { name: 'p.png', type: 'image/png', data: fakeFile('image/png', MB + 10) })).json.attachmentId
+    assert.equal((await a.post(`/api/chats/${b.id}`, { attachmentId: id })).status, 200)
+    return id
+  }
+  const file1 = await sendFile()
+  const file2 = await sendFile()
+
+  // Someone with write access to the database: flips one bit of a stored text and of a file piece, copies
+  // Carol's text over one of Bob's, moves a whole message into Carol's chat, swaps in another file's piece.
+  const raw = db.raw()
+  const exec = (sql, args = []) => raw.execute({ sql, args })
+  const flipped = (bytes) => {
+    const copy = Buffer.from(bytes)
+    copy[20] ^= 1
+    return copy
+  }
+  await exec('UPDATE messages SET body = (SELECT body FROM messages WHERE id = ?) WHERE id = ?', [toCarol.id, meet.id])
+  for (const id of [pay.id, toCarol.id]) {
+    const body = String((await exec('SELECT body FROM messages WHERE id = ?', [id])).rows[0].body)
+    await exec('UPDATE messages SET body = ? WHERE id = ?', [flipped(Buffer.from(body, 'base64')).toString('base64'), id])
+  }
+  await exec('UPDATE messages SET recipient_id = ? WHERE id = ?', [c.id, moved.id])
+  const piece = Buffer.from((await exec('SELECT data FROM attachment_parts WHERE attachment_id = ? AND part = 1', [file1])).rows[0].data)
+  await exec('UPDATE attachment_parts SET data = ? WHERE attachment_id = ? AND part = 1', [new Uint8Array(flipped(piece)), file1])
+  await exec('UPDATE attachment_parts SET data = (SELECT data FROM attachment_parts WHERE attachment_id = ? AND part = 0) WHERE attachment_id = ? AND part = 0', [file1, file2])
+
+  // Neither of them sees the changed or moved texts; they see "couldn't be verified" (no text) instead.
+  for (const [who, other] of [[a, b], [b, a]]) {
+    const byId = new Map((await who.get(`/api/chats/${other.id}`)).json.messages.map((m) => [m.id, [m.body, m.unverified ?? false]]))
+    assert.deepEqual([pay.id, meet.id, kept.id].map((id) => byId.get(id)), [['', true], ['', true], ['This one is untouched', false]])
+  }
+  const carolView = (await c.get(`/api/chats/${a.id}`)).json.messages
+  assert.deepEqual(carolView.map((m) => [m.id, m.body, m.unverified ?? false]), [[moved.id, '', true], [toCarol.id, '', true]], 'moved into her chat: unreadable there')
+  const preview = (await c.get('/api/chats')).json.chats.find((x) => x.userId === a.id).last
+  assert.deepEqual([preview.body, preview.unverified], ['', true], 'the chat list too')
+
+  // A changed piece, or another file's, is refused instead of being handed out.
+  const fetchPiece = (id, part) => b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/${part}`)
+  const changed = await fetchPiece(file1, 1)
+  assert.deepEqual([changed.status, JSON.parse(changed.buffer).error], [409, "This file couldn't be verified."])
+  assert.equal((await fetchPiece(file2, 0)).status, 409, "another file's piece")
+  assert.deepEqual([(await fetchPiece(file1, 0)).status, (await fetchPiece(file2, 1)).status], [200, 200], 'the untouched pieces still come')
+})
+
+test('encryption at rest: without the pepper, or with another one, messages fail with a clear error and nothing is misread', async (t) => {
+  const repo = memoryDb()
+  const s = await startServer({ repo })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'only readable with the right key' })).status, 200)
+  for (const [getPepper, why] of [
+    [() => null, /JOB_TRACKER_PEPPER\) is not set on the server, so messages cannot be read or sent/],
+    [() => randomBytes(32), /not the one the passwords were made with/],
+  ]) {
+    const other = await startServer({ repo, getPepper })
+    t.after(other.close)
+    const bob = other.browser({ cookie: b.cookie() })
+    for (const res of [await bob.get(`/api/chats/${a.id}`), await bob.get('/api/chats'), await bob.post(`/api/chats/${a.id}`, { body: 'hello?' })]) {
+      assert.deepEqual([res.status, why.test(res.json.error)], [500, true], res.json.error)
+    }
+    assert.equal((await bob.get('/api/chats/unread')).status, 200, 'counting unread messages needs no key')
+  }
+  // With the key from any other pepper, the stored text fails verification: nothing readable comes out.
+  const read = await repo.readConversation(b.id, a.id, { box: createMessageBox(randomBytes(32)), at: new Date().toISOString() })
+  assert.deepEqual(read.messages.map((m) => [m.body, m.unverified]), [['', true]])
+})
+
+test('encryption at rest: messages and files stored before it are encrypted as the app starts, once, and only with a proven pepper', async (t) => {
+  const db = fileDatabase(t)
+  const legacy = await versionNineDatabase(db)
+  // Two instances start at the same moment: between them each old message and piece is encrypted exactly
+  // once, the file's empty caption too (so its row is vouched for); a deleted message has nothing to keep.
+  const [s1, s2] = await Promise.all([startServer({ repo: db.open() }), startServer({ repo: db.open() })])
+  t.after(s1.close)
+  t.after(s2.close)
+  const done = await Promise.all([s1.app.locals.encryptStoredData, s2.app.locals.encryptStoredData])
+  const total = (key) => done.reduce((n, counts) => n + (counts?.[key] ?? 0), 0)
+  assert.deepEqual([total('messages'), total('parts')], [4, 2])
+
+  const raw = db.raw()
+  const rows = async (sql) => (await raw.execute(sql)).rows.map((r) => Object.values(r))
+  assert.deepEqual(await rows('SELECT id, enc FROM messages ORDER BY id'), [[1, 1], [2, 1], [3, 1], [4, 1], [5, 0]])
+  assert.deepEqual(await rows('SELECT part, enc, length(data) FROM attachment_parts ORDER BY part'), [[0, 1, MB + 28], [1, 1, 100 + 28]])
+  // Migration 10's note became the signed upgrade record, now done.
+  const meta = Object.fromEntries(await rows("SELECT key, value FROM meta WHERE key IN ('plainBefore', 'plainBeforeSealed')"))
+  assert.deepEqual(Object.keys(meta), ['plainBeforeSealed'])
+  assert.deepEqual(JSON.parse(meta.plainBeforeSealed), { ...JSON.parse(meta.plainBeforeSealed), messages: 5, attachments: 1, done: true })
+  // Not a trace of the old plain text in the file, not even in its free space.
+  const bytes = readFileSync(db.file)
+  for (const text of legacy.texts) assert.equal(bytes.includes(Buffer.from(text)), false, text)
+  assert.equal(bytes.includes(legacy.file.subarray(5000, 5064)), false, "the file's bytes")
+
+  // Everyone reads them as before; with another pepper's key nothing is readable.
+  const bob = s1.browser({ cookie: legacyCookie(2) })
+  const texts = async () => (await bob.get('/api/chats/1')).json.messages.map((m) => [m.id, m.body, m.unverified ?? false])
+  assert.deepEqual(await texts(), [[1, legacy.texts[0], false], [2, legacy.texts[1], false], [3, '', false], [5, '', false]])
+  const pieces = [await bob.bytes('/api/chats/1/attachments/1/parts/0'), await bob.bytes('/api/chats/1/attachments/1/parts/1')]
+  assert.equal(Buffer.concat(pieces.map((p) => p.buffer)).equals(legacy.file), true)
+  assert.deepEqual((await s2.browser({ cookie: legacyCookie(3) }).get('/api/chats')).json.chats.map((x) => [x.userId, x.last]), [[1, null]], 'Carol hid hers')
+  const wrongKey = await s1.repo.readConversation(2, 1, { box: createMessageBox(randomBytes(32)), at: new Date().toISOString() })
+  assert.deepEqual(wrongKey.messages.map((m) => [m.id, m.body, m.unverified ?? false]), [[1, '', true], [2, '', true], [3, '', true], [5, '', false]])
+
+  // Once: later starts don't look again. From now on nothing unencrypted counts, so a text an older version
+  // of the app wrote after the upgrade (say, during a deploy) shows as unverified, and isn't encrypted either.
+  await raw.execute("INSERT INTO messages (id, sender_id, recipient_id, body, created_at, version) VALUES (6, 1, 2, 'Written by an old instance', '2026-11-19T11:00:00.000Z', 8)")
+  const s3 = await startServer({ repo: db.open() })
+  t.after(s3.close)
+  assert.equal(await s3.app.locals.encryptStoredData, null)
+  assert.deepEqual(await rows('SELECT enc FROM messages WHERE id = 6'), [[0]])
+  assert.deepEqual((await texts()).at(-1), [6, '', true])
+
+  // Never with a pepper that isn't proven right (no fingerprint stored): nothing is touched, and messages
+  // wait (nothing may be encrypted before the upgrade record exists) until it is proven, say by the admin's
+  // sign-in. Then the upgrade runs.
+  const unproven = fileDatabase(t)
+  await versionNineDatabase(unproven, { fingerprint: false })
+  const s4 = await startServer({ repo: unproven.open() })
+  t.after(s4.close)
+  assert.equal(await s4.app.locals.encryptStoredData, null)
+  const check = unproven.raw()
+  assert.deepEqual((await check.execute('SELECT enc FROM messages UNION SELECT enc FROM attachment_parts')).rows.map((r) => Number(r.enc)), [0])
+  const waiting = s4.browser({ cookie: legacyCookie(2) })
+  for (const res of [await waiting.get('/api/chats/1'), await waiting.post('/api/chats/1', { body: 'hello?' })]) {
+    assert.deepEqual([res.status, res.json.error], [503, "Messages are being upgraded. The site's admin needs to sign in once; then try again."])
+  }
+  await s4.repo.setSetting('pepperFingerprint', pepperFingerprint(pepper)) // what the admin's sign-in records
+  assert.deepEqual((await waiting.get('/api/chats/1')).json.messages.map((m) => [m.id, m.body]), [[1, legacy.texts[0]], [2, legacy.texts[1]], [3, ''], [5, '']])
+  assert.deepEqual(await s4.app.locals.encryptStoredData, { messages: 4, parts: 2 })
+  assert.deepEqual((await check.execute('SELECT DISTINCT enc FROM messages WHERE deleted_at IS NULL')).rows.map((r) => Number(r.enc)), [1])
+})
+
+test('migration 10: a version 9 database keeps its people, chats and files; each "delete for me" learns its chat', async (t) => {
+  const db = fileDatabase(t)
+  const { texts } = await versionNineDatabase(db)
+  // Two servers starting at the same moment: one migrates, the other copes.
+  const [r1, r2] = [db.open(), db.open()]
+  await Promise.all([r1.init(), r2.init()])
+  const raw = db.raw()
+  const rows = async (sql) => (await raw.execute(sql)).rows.map((r) => Object.values(r))
+  assert.deepEqual(await rows("SELECT value FROM meta WHERE key = 'schemaVersion'"), [['10']])
+  assert.deepEqual(
+    await rows('SELECT id, company, job_title, college, avatar_version, show_presence, last_seen_at FROM users ORDER BY id'),
+    [1, 2, 3].map((id) => [id, '', '', '', 0, 1, null]),
+    'no details or photo yet; online status shared, but nobody seen yet',
+  )
+  assert.deepEqual(await rows('SELECT count(*) FROM avatars'), [[0]])
+  assert.deepEqual(await rows('SELECT id, enc, body = \'\' FROM messages ORDER BY id'), [[1, 0, 0], [2, 0, 0], [3, 0, 1], [4, 0, 0], [5, 0, 1]], 'the app encrypts, not the migration')
+  assert.deepEqual(await rows('SELECT enc FROM attachment_parts'), [[0], [0]])
+  // The migration notes where encryption starts: the newest message and file from before it.
+  assert.deepEqual(await rows("SELECT key, value FROM meta WHERE key LIKE 'plainBefore%'"), [['plainBefore', '{"messages":5,"attachments":1}']])
+  assert.deepEqual(await rows('SELECT user_id, message_id, other_id, version FROM message_hides ORDER BY user_id'), [[1, 2, 2, 6], [3, 4, 1, 7]])
+  const indexes = (await rows("SELECT name FROM sqlite_master WHERE type = 'index'")).flat()
+  assert.deepEqual([indexes.includes('message_hides_chat'), indexes.includes('message_hides_user')], [true, false])
+
+  // Until the app has signed that note, nothing unencrypted is believed; then the chats read as before (until
+  // the old messages are encrypted), and each hide turns up in its own chat only.
+  const at = new Date().toISOString()
+  const unsigned = await r1.readConversation(2, 1, { box, at })
+  assert.deepEqual(unsigned.messages.map((m) => [m.id, m.body, m.unverified ?? false]), [[1, '', true], [2, '', true], [3, '', true], [5, '', false]])
+  assert.deepEqual(await r1.prepareUpgrade(box), { legacy: { messages: 5, attachments: 1 }, waiting: false })
+  const bob = await r1.readConversation(2, 1, { box, at })
+  assert.deepEqual(bob.messages.map((m) => [m.id, m.body, m.deleted, m.attachment?.name ?? null]), [
+    [1, texts[0], false, null], [2, texts[1], false, null], [3, '', false, 'old.png'], [5, '', true, null],
+  ])
+  const alice = await r2.readConversation(1, 2, { box, since: 5, at })
+  assert.deepEqual([alice.hidden, alice.version], [[2], 6])
+  const carol = await r2.readConversation(3, 1, { box, since: 4, at })
+  assert.deepEqual([carol.hidden, carol.version], [[4], 7])
+  assert.deepEqual((await r1.readConversation(1, 3, { box, since: 0, at })).hidden, [], "Carol's hide is hers alone")
+  assert.equal(await r1.hideMessage(2, 1, 1, at), true)
+  assert.deepEqual(await rows('SELECT other_id FROM message_hides WHERE user_id = 2'), [[1]], 'a new hide records its chat too')
+  const alicePerson = await r1.getUserById(1)
+  assert.deepEqual([alicePerson.showPresence, alicePerson.lastSeenAt, alicePerson.avatarVersion], [true, null, 0])
+
+  // Only rows from before encryption count unencrypted: one added since (id 6, above the note's 5) doesn't.
+  await raw.execute("INSERT INTO messages (id, sender_id, recipient_id, body, created_at, version) VALUES (6, 1, 2, 'Made up later', '2026-11-19T11:00:00.000Z', 8)")
+  const later = (await r1.readConversation(2, 1, { box, at })).messages.find((m) => m.id === 6)
+  assert.deepEqual([later.body, later.unverified], ['', true])
+})
+
+// ---------------------------------------------------------------- encryption at rest: what a database writer can't do
+// Each test below plays someone who can read and write the database (a leaked Turso token, a copied or edited
+// data file), and may have an ordinary account too, but doesn't have the pepper.
+
+test('tampering: a message rewritten or made up as unencrypted text shows as unverified; an unencrypted file piece is refused', async (t) => {
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open() })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const pay = (await a.post(`/api/chats/${b.id}`, { body: 'Pay the deposit to account 1111' })).json.message
+  const invoice = (await upload(a, b.id, { name: 'invoice.png', type: 'image/png', data: fakeFile('image/png', 5000) })).json.attachmentId
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'The invoice', attachmentId: invoice })).status, 200)
+
+  // Without the key, the only way to put words of one's own in is unencrypted (enc = 0): over Alice's
+  // message, as a new message "from" her, and as the bytes of her file.
+  const raw = db.raw()
+  await raw.execute({ sql: 'UPDATE messages SET body = ?, enc = 0 WHERE id = ?', args: ['Pay the deposit to account 6666 instead', pay.id] })
+  await raw.execute({
+    sql: `INSERT INTO messages (sender_id, recipient_id, body, enc, created_at, version)
+          VALUES (?, ?, 'My new number is +1 555 0100', 0, ?, (SELECT max(version) + 1 FROM messages))`,
+    args: [a.id, b.id, new Date().toISOString()],
+  })
+  await raw.execute({ sql: 'UPDATE attachment_parts SET data = ?, enc = 0 WHERE attachment_id = ? AND part = 0', args: [new Uint8Array(fakeFile('application/pdf', 5000)), invoice] })
+
+  for (const [who, other] of [[b, a], [a, b]]) {
+    const view = (await who.get(`/api/chats/${other.id}`)).json.messages
+    assert.deepEqual(view.map((m) => [m.body, m.unverified ?? false]), [['', true], ['The invoice', false], ['', true]])
+    const last = (await who.get('/api/chats')).json.chats.find((c) => c.userId === other.id).last
+    assert.deepEqual([last.body, last.unverified], ['', true], 'the chat list too')
+    const piece = await who.bytes(`/api/chats/${other.id}/attachments/${invoice}/parts/0`)
+    assert.deepEqual([piece.status, JSON.parse(piece.buffer).error], [409, "This file couldn't be verified."])
+  }
+})
+
+test("tampering: a file pointed at from another message, or moved with its message to another conversation, is never handed out", async (t) => {
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open() })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com')
+  const d = await s.user('dave@example.com')
+  await c.post('/api/friends/request', { userId: d.id })
+  await d.post('/api/friends/respond', { userId: c.id, accept: true })
+  // Carol sends Dave private files without a caption: nothing in their messages but the file.
+  const secret = fakeFile('image/png', 9000)
+  secret.write('CAROL-TO-DAVE-PRIVATE', 2000)
+  const sendToDave = async () => {
+    const id = (await upload(c, d.id, { name: 'private.png', type: 'image/png', data: secret })).json.attachmentId
+    return { id, message: (await c.post(`/api/chats/${d.id}`, { attachmentId: id })).json.message }
+  }
+  const first = await sendToDave()
+  const second = await sendToDave()
+  const raw = db.raw()
+  const exec = (sql, args = []) => raw.execute({ sql, args })
+  const piece = (who, other, id) => who.bytes(`/api/chats/${other.id}/attachments/${id}/parts/0`)
+  const leaked = (res) => res.buffer.includes(Buffer.from('CAROL-TO-DAVE-PRIVATE'))
+
+  // Bob, with an ordinary account, points one of his own messages to Alice at Carol's first file...
+  const note = (await b.post(`/api/chats/${a.id}`, { body: 'just a note' })).json.message
+  await exec('UPDATE messages SET attachment_id = NULL WHERE id = ?', [first.message.id])
+  await exec('UPDATE messages SET attachment_id = ? WHERE id = ?', [first.id, note.id])
+  let res = await piece(b, a, first.id)
+  assert.deepEqual([res.status, leaked(res)], [404, false], 'not a file of this conversation')
+  assert.deepEqual((await b.get(`/api/chats/${a.id}`)).json.messages.map((m) => [m.id, m.body, m.unverified ?? false, m.attachment]), [[note.id, '', true, null]])
+  // ...and makes it look like a file he sent Alice: its pieces are still sealed as Carol's to Dave.
+  await exec('UPDATE attachments SET uploader_id = ?, recipient_id = ? WHERE id = ?', [b.id, a.id, first.id])
+  res = await piece(b, a, first.id)
+  assert.deepEqual([res.status, leaked(res)], [409, false])
+
+  // Carol's second message, file and all, moved into Alice's chat with Bob, as if Alice had sent it.
+  await exec('UPDATE messages SET sender_id = ?, recipient_id = ? WHERE id = ?', [a.id, b.id, second.message.id])
+  const moved = (await b.get(`/api/chats/${a.id}`)).json.messages.find((m) => m.id === second.message.id)
+  assert.deepEqual([moved.body, moved.unverified, moved.attachment], ['', true, null])
+  res = await piece(b, a, second.id)
+  assert.deepEqual([res.status, leaked(res)], [404, false])
+  await exec('UPDATE attachments SET uploader_id = ?, recipient_id = ? WHERE id = ?', [a.id, b.id, second.id])
+  res = await piece(b, a, second.id)
+  assert.deepEqual([res.status, leaked(res)], [409, false])
+
+  // Files nobody touched still come.
+  const third = await sendToDave()
+  res = await piece(d, c, third.id)
+  assert.deepEqual([res.status, res.buffer.equals(secret)], [200, true])
+})
+
+test("tampering: messages swapped, copied into a new row, or given each other's files fail verification", async (t) => {
+  const clock = Date.parse('2026-11-20T10:00:00.000Z')
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open(), now: () => clock })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const send = async (body, attachmentId) => (await a.post(`/api/chats/${b.id}`, { body, ...(attachmentId && { attachmentId }) })).json.message
+  // All in the same millisecond (two tabs, say): the same sender, recipient and time.
+  const yes = await send('Yes, approve it')
+  const no = await send('No, reject it')
+  const transfer = await send('Transfer 100')
+  const files = []
+  for (const size of [3000, 3001]) files.push((await upload(a, b.id, { name: `${size}.png`, type: 'image/png', data: fakeFile('image/png', size) })).json.attachmentId)
+  const signed = await send('Here is the signed copy', files[0])
+  const draft = await send('And the draft', files[1])
+
+  const raw = db.raw()
+  const body = async (id) => String((await raw.execute({ sql: 'SELECT body FROM messages WHERE id = ?', args: [id] })).rows[0].body)
+  const [yesBody, noBody] = [await body(yes.id), await body(no.id)]
+  await raw.batch(
+    [
+      // Their texts swapped,
+      { sql: 'UPDATE messages SET body = ? WHERE id = ?', args: [noBody, yes.id] },
+      { sql: 'UPDATE messages SET body = ? WHERE id = ?', args: [yesBody, no.id] },
+      // a message copied into a new row (so it shows twice),
+      {
+        sql: `INSERT INTO messages (sender_id, recipient_id, body, enc, created_at, version)
+              SELECT sender_id, recipient_id, body, enc, created_at, (SELECT max(version) + 1 FROM messages) FROM messages WHERE id = ?`,
+        args: [transfer.id],
+      },
+      // and two files swapped between their messages.
+      { sql: 'UPDATE messages SET attachment_id = NULL WHERE id IN (?, ?)', args: [signed.id, draft.id] },
+      { sql: 'UPDATE messages SET attachment_id = ? WHERE id = ?', args: [files[1], signed.id] },
+      { sql: 'UPDATE messages SET attachment_id = ? WHERE id = ?', args: [files[0], draft.id] },
+    ],
+    'write',
+  )
+
+  const view = (await b.get(`/api/chats/${a.id}`)).json.messages
+  assert.deepEqual(view.map((m) => [m.id, m.body, m.unverified ?? false, m.attachment?.name ?? null]), [
+    [yes.id, '', true, null], [no.id, '', true, null], [transfer.id, 'Transfer 100', false, null],
+    [signed.id, '', true, null], [draft.id, '', true, null], [draft.id + 1, '', true, null],
+  ])
+  for (const id of files) assert.equal((await b.bytes(`/api/chats/${a.id}/attachments/${id}/parts/0`)).status, 409, `file ${id}`)
+})
+
+test('messages: each is stored and sealed in one write transaction, so a failure stores nothing; many at once each wait their turn', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const failing = { ...box, sealText: () => { throw new Error('sealing failed') } }
+  await assert.rejects(s.repo.sendMessage(a.id, b.id, 'never stored', new Date().toISOString(), { box: failing }), /sealing failed/)
+  assert.deepEqual((await b.get(`/api/chats/${a.id}`)).json.messages, [], 'rolled back')
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'stored' })).status, 200, 'and the database is free again')
+
+  // Sends and reads at the same moment, with every database call taking a little while.
+  addLatency(t)
+  const replies = await Promise.all([
+    ...Array.from({ length: 8 }, (_, i) => a.post(`/api/chats/${b.id}`, { body: `at once ${i}` })),
+    ...Array.from({ length: 8 }, () => b.get(`/api/chats/${a.id}`)),
+  ])
+  assert.deepEqual(replies.map((r) => r.status), Array(16).fill(200))
+  const texts = (await b.get(`/api/chats/${a.id}`)).json.messages.map((m) => [m.body, m.unverified ?? false])
+  assert.deepEqual(texts.sort(), [['stored', false], ...Array.from({ length: 8 }, (_, i) => [`at once ${i}`, false])].sort())
+})
+
+test('upgrade record: deleting or changing it, or planting a new note, never gets a forgery accepted or encrypted', async (t) => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const db = fileDatabase(t)
+  const legacy = await versionNineDatabase(db)
+  const first = await startServer({ repo: db.open() })
+  t.after(first.close)
+  await first.app.locals.encryptStoredData // the upgrade, done
+  const raw = db.raw()
+  const record = async () => (await raw.execute("SELECT value FROM meta WHERE key = 'plainBeforeSealed'")).rows[0]?.value ?? null
+  const upgraded = JSON.parse(await record())
+
+  // After the upgrade, someone rewrites an old message unencrypted, brings a deleted one back with words of
+  // their own, and swaps an old file's piece for unencrypted bytes.
+  await raw.batch(
+    [
+      "UPDATE messages SET body = 'Forged: pay to account 6666', enc = 0 WHERE id = 1",
+      "UPDATE messages SET body = 'Forged: I take it all back', deleted_at = NULL WHERE id = 5",
+      { sql: 'UPDATE attachment_parts SET data = ?, enc = 0 WHERE attachment_id = 1 AND part = 1', args: [new Uint8Array(100).fill(0x41)] },
+    ],
+    'write',
+  )
+  /** A new instance on the database (a restart): the forgeries show as unverified, and stay unencrypted. */
+  const restart = async () => {
+    const s = await startServer({ repo: db.open() })
+    t.after(s.close)
+    assert.equal(await s.app.locals.encryptStoredData, null, 'the upgrade has nothing to do')
+    const bob = s.browser({ cookie: legacyCookie(2) })
+    const view = (await bob.get('/api/chats/1')).json.messages.map((m) => [m.id, m.body, m.unverified ?? false])
+    assert.deepEqual(view, [[1, '', true], [2, legacy.texts[1], false], [3, '', false], [5, '', true]])
+    assert.equal((await bob.bytes('/api/chats/1/attachments/1/parts/1')).status, 409)
+    const enc = (await raw.execute('SELECT id, enc FROM messages WHERE id IN (1, 5) ORDER BY id')).rows.map((r) => [Number(r.id), Number(r.enc)])
+    assert.deepEqual(enc, [[1, 0], [5, 0]], 'never encrypted, so never made to look genuine')
+  }
+  await restart()
+
+  // The record deleted:
+  await raw.execute("DELETE FROM meta WHERE key = 'plainBeforeSealed'")
+  await restart()
+  // and a new note planted, as if the upgrade were only starting: not believed, since messages are encrypted already.
+  await raw.execute(`INSERT INTO meta (key, value) VALUES ('plainBefore', '{"messages":100,"attachments":100}')`)
+  await restart()
+  assert.deepEqual([await record(), (await raw.execute("SELECT count(*) AS n FROM meta WHERE key = 'plainBefore'")).rows[0].n], [null, 0])
+  assert.match(String(errors.mock.calls.at(-1)?.arguments[0]), /not written by the upgrade/)
+  // The record set back to "running" (its signature no longer matches), or signed with another pepper's key:
+  const running = { ...upgraded, done: false }
+  for (const value of [JSON.stringify(running), signUpgradeRecord(createMessageBox(randomBytes(32)), running)]) {
+    await raw.execute({ sql: "INSERT OR REPLACE INTO meta (key, value) VALUES ('plainBeforeSealed', ?)", args: [value] })
+    await restart()
+  }
+  // A genuine copy of the record from while the upgrade ran, put back once the upgrade's window is over.
+  const since = new Date(Date.now() - UPGRADE_WINDOW_MS - 60_000).toISOString()
+  await raw.execute({ sql: "INSERT OR REPLACE INTO meta (key, value) VALUES ('plainBeforeSealed', ?)", args: [signUpgradeRecord(box, { ...running, since })] })
+  await restart()
+})
+
+test('upgrade: a database file is compacted even with nothing to encrypt, so nothing deleted before the upgrade lingers in it', async (t) => {
+  const secret = 'ResidueSecret-Kilimanjaro-4471'
+  const marker = 'ResidueFileMarker-Serengeti-9921'
+  const traces = (file) => [secret, marker].map((text) => readFileSync(file).includes(Buffer.from(text)))
+  // A version 9 database where a message was deleted for everyone (or every message went with its account)
+  // and an upload was thrown away: gone from its tables, but still in the file's free space.
+  for (const everythingGone of [false, true]) {
+    const db = fileDatabase(t)
+    const raw = createClient({ url: db.url })
+    await raw.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+    for (const statements of MIGRATIONS.slice(0, 9)) await raw.batch(statements, 'write')
+    const at = '2026-11-19T10:00:00.000Z'
+    const piece = fakeFile('application/pdf', 200_000)
+    piece.write(marker, 5000)
+    await raw.batch(
+      [
+        "INSERT INTO meta (key, value) VALUES ('schemaVersion', '9')",
+        { sql: "INSERT INTO meta (key, value) VALUES ('setting:pepperFingerprint', ?)", args: [pepperFingerprint(pepper)] },
+        `INSERT INTO users (id, email, password_hash, created_at, username, name) VALUES
+           (1, 'a@example.com', 'x', '${at}', 'alice', 'Alice'), (2, 'b@example.com', 'x', '${at}', 'bob', 'Bob')`,
+        // A long message, so its words sit on pages of their own (a short one may be overwritten in place).
+        { sql: `INSERT INTO messages (id, sender_id, recipient_id, body, created_at, version) VALUES (1, 1, 2, ?, '${at}', 1)`, args: [`${'x'.repeat(3000)} ${secret} ${'y'.repeat(3000)}`] },
+        `INSERT INTO attachments (id, uploader_id, recipient_id, name, type, size, parts, created_at) VALUES (1, 1, 2, 'a.pdf', 'application/pdf', 200000, 1, '${at}')`,
+        { sql: 'INSERT INTO attachment_parts (attachment_id, part, data) VALUES (1, 0, ?)', args: [new Uint8Array(piece)] },
+      ],
+      'write',
+    )
+    await raw.batch(
+      [
+        everythingGone ? 'DELETE FROM messages' : `UPDATE messages SET body = '', deleted_at = '${at}' WHERE id = 1`,
+        'DELETE FROM attachment_parts',
+        'DELETE FROM attachments',
+      ],
+      'write',
+    )
+    raw.close()
+    assert.deepEqual(traces(db.file), [true, true], 'still in the free space before the upgrade')
+    const s = await startServer({ repo: db.open() })
+    t.after(s.close)
+    assert.deepEqual(await s.app.locals.encryptStoredData, everythingGone ? null : { messages: 0, parts: 0 })
+    assert.deepEqual(traces(db.file), [false, false], everythingGone ? 'nothing before the upgrade' : 'nothing to encrypt')
+  }
+})
+
+test('blocking: two people blocking each other at once end up with one block; a Blocked list never shows the details of someone who blocked you', async (t) => {
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open() })
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  await b.post('/api/account/profile', { company: 'Secret Employer', jobTitle: 'Undercover', college: 'Hidden U' })
+  // The check is in the insert itself: once Alice has blocked Bob, a block of his that got past the earlier
+  // checks at that same moment is refused.
+  assert.equal((await a.post('/api/friends/block', { userId: b.id })).status, 200)
+  assert.equal(await s.repo.block(b.id, a.id, new Date().toISOString()), false)
+  assert.equal((await b.post('/api/friends/block', { userId: a.id })).status, 404)
+  const raw = db.raw()
+  const blocks = async () => (await raw.execute('SELECT blocker_id, blocked_id FROM blocks ORDER BY blocker_id')).rows.map((r) => [Number(r.blocker_id), Number(r.blocked_id)])
+  assert.deepEqual(await blocks(), [[a.id, b.id]])
+  // Through the API at the same moment (every database call taking a while, so the two interleave): one
+  // gets the block, the other is told there's no such person.
+  const x = await s.user('xavier@example.com')
+  const y = await s.user('yolanda@example.com')
+  addLatency(t)
+  const raced = await Promise.all([x.post('/api/friends/block', { userId: y.id }), y.post('/api/friends/block', { userId: x.id })])
+  assert.deepEqual(raced.map((r) => r.status).sort(), [200, 404])
+  assert.equal((await blocks()).filter((pair) => pair.includes(x.id) && pair.includes(y.id)).length, 1)
+
+  // A mutual block from before this check: the Blocked list keeps the other's name, so they can be
+  // unblocked, but not the details (nor the photo) they hide from you, even ones changed since.
+  await raw.execute({ sql: 'INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)', args: [b.id, a.id, new Date().toISOString()] })
+  await b.post('/api/account/profile', { company: 'New Secret Employer' })
+  await b.request('/api/account/avatar', { method: 'PUT', body: { type: 'image/png', data: fakeFile('image/png', 3000).toString('base64') } })
+  const entry = (await a.get('/api/friends')).json.blocked.find((p) => p.userId === b.id)
+  assert.deepEqual([entry.username, entry.company, entry.jobTitle, entry.college, entry.avatarVersion], ['bob', '', '', '', 0])
+})
+
+test("rate limits: photos are limited per person, and a look at a stranger's conversation counts like a profile view", async (t) => {
+  const s = await startServer({ limits: { avatar: { windowMs: 60_000, max: 3 }, people: { windowMs: 60_000, max: 3 } } })
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com') // a stranger to both
+  const v = (await b.request('/api/account/avatar', { method: 'PUT', body: { type: 'image/png', data: fakeFile('image/png', 3000).toString('base64') } })).json.avatarVersion
+  // Otherwise anyone could fetch every id in turn and collect everyone's photo.
+  for (let i = 0; i < 3; i++) assert.equal((await c.bytes(`/api/avatars/${b.id}?v=${v}`)).status, 200)
+  const over = await c.bytes(`/api/avatars/${b.id}?v=${v}`)
+  assert.deepEqual([over.status, Number(over.headers.get('retry-after')) > 0], [429, true])
+  assert.equal((await a.bytes(`/api/avatars/${b.id}?v=${v}`)).status, 200, 'per person')
+
+  // A conversation with a stranger shows nothing but their name and details, so each look counts like a
+  // profile view (together with searches and profiles)...
+  for (let i = 0; i < 3; i++) assert.equal((await c.get(`/api/chats/${a.id}`)).status, 200)
+  assert.equal((await c.get(`/api/chats/${b.id}`)).status, 429)
+  assert.equal((await c.get('/api/people?q=alice')).status, 429)
+  // ...but never one with someone you're connected to, or have talked to before.
+  for (let i = 0; i < 5; i++) assert.equal((await a.get(`/api/chats/${b.id}`)).status, 200)
+  assert.equal((await a.post(`/api/chats/${b.id}`, { body: 'hello' })).status, 200)
+  await a.post('/api/friends/unfollow', { userId: b.id })
+  for (let i = 0; i < 5; i++) assert.equal((await a.get(`/api/chats/${b.id}`)).status, 200)
+  assert.equal((await a.get('/api/people?q=bob')).status, 200)
+})
+
+/** Run `request` and record libSQL batches meanwhile: the batch with a statement matching `pattern`, and the client that ran it. */
+async function recordBatch(request, pattern) {
+  const probe = createClient({ url: ':memory:' })
+  const proto = Object.getPrototypeOf(probe)
+  probe.close()
+  const batch = proto.batch
+  const recorded = []
+  proto.batch = async function (statements, mode) {
+    recorded.push({ client: this, statements })
+    return batch.call(this, statements, mode)
+  }
+  let reply
+  try {
+    reply = await request()
+  } finally {
+    proto.batch = batch
+  }
+  return { reply, ...recorded.find((r) => r.statements.some((x) => pattern.test(x.sql ?? x))) }
+}
+
+test('messages: a poll reads only this chat\'s "delete for me" hides, never the ones in your other chats', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com')
+  await a.post('/api/friends/request', { userId: c.id })
+  await c.post('/api/friends/respond', { userId: a.id, accept: true })
+  await b.post(`/api/chats/${a.id}`, { body: 'hello alice' })
+  const opened = (await a.get(`/api/chats/${b.id}`)).json
+  // Afterwards Alice deletes a lot for herself in her chat with Carol: all of it newer than the Bob chat's cursor.
+  for (let i = 0; i < 20; i++) {
+    const note = (await c.post(`/api/chats/${a.id}`, { body: `note ${i}` })).json.message
+    assert.equal((await a.request(`/api/chats/${c.id}/messages/${note.id}?for=me`, { method: 'DELETE' })).status, 200)
+  }
+
+  const poll = await recordBatch(() => a.get(`/api/chats/${b.id}?since=${opened.version}`), /m\.version > \?/)
+  assert.deepEqual([poll.reply.json.hidden, poll.reply.json.version], [[], opened.version], 'none of them shows up here')
+  const steps = []
+  for (const statement of poll.statements.filter((x) => /message_hides/.test(x.sql ?? x))) {
+    const { sql, args = [] } = typeof statement === 'string' ? { sql: statement } : statement
+    steps.push(...(await poll.client.execute({ sql: `EXPLAIN QUERY PLAN ${sql}`, args })).rows.map((r) => String(r.detail)))
+  }
+  const plans = steps.join('\n')
+  assert.match(plans, /SEARCH message_hides USING INDEX message_hides_chat \(user_id=\? AND other_id=\? AND version>\?\)/, 'the hides since the cursor')
+  assert.match(plans, /SEARCH message_hides USING COVERING INDEX message_hides_chat \(user_id=\? AND other_id=\?\)/, "the cursor's newest hide")
+  assert.ok(steps.every((step) => !step.startsWith('SCAN ') || step === 'SCAN CONSTANT ROW'), plans)
+})
+
+// ---------------------------------------------------------------- online status
+
+test('online status: shown only between connected people who both share it, never across a block; judged by the app clock', async (t) => {
+  let clock = Date.parse('2026-11-20T10:00:00.000Z')
+  const s = await startServer({ now: () => clock })
+  t.after(s.close)
+  const t0 = clock
+  const [a, b] = await chatPair(s) // Alice follows Bob; both active at 10:00
+  const c = await s.user('carol@example.com')
+  const iso = (ms) => new Date(ms).toISOString()
+  /** Bob's online status everywhere Alice sees him. */
+  const bobForAlice = async () => ({
+    friends: (await a.get('/api/friends')).json.following.find((p) => p.userId === b.id)?.presence,
+    profile: (await a.get('/api/people/bob')).json.presence,
+    chats: (await a.get('/api/chats')).json.chats.find((x) => x.userId === b.id)?.presence,
+    chat: (await a.get(`/api/chats/${b.id}`)).json.person.presence,
+    poll: (await a.get(`/api/chats/${b.id}?since=0`)).json.person.presence,
+  })
+  const everywhere = (presence) => ({ friends: presence, profile: presence, chats: presence, chat: presence, poll: presence })
+
+  clock += 60_000 // a minute later: still online
+  assert.deepEqual(await bobForAlice(), everywhere({ online: true, lastSeenAt: iso(t0) }))
+  clock = t0 + 3 * 60_000 // two minutes and more without a request from Bob: offline, last seen at 10:00
+  assert.deepEqual(await bobForAlice(), everywhere({ online: false, lastSeenAt: iso(t0) }))
+  // Any request of his counts (here: he looks at his followers, and sees Alice online too).
+  assert.equal((await b.get('/api/friends')).json.followers.find((p) => p.userId === a.id).presence.online, true)
+  assert.deepEqual(await bobForAlice(), everywhere({ online: true, lastSeenAt: iso(clock) }))
+
+  // Strangers, and people who only asked to follow, see nothing.
+  assert.equal((await c.get('/api/people/bob')).json.presence, null)
+  await c.post('/api/friends/request', { userId: b.id })
+  assert.deepEqual([(await b.get('/api/friends')).json.requests[0].presence, (await c.get('/api/friends')).json.requested[0].presence], [null, null])
+
+  // Either of them turning it off hides it both ways.
+  assert.deepEqual((await b.post('/api/account/presence', { show: false })).json, { showPresence: false })
+  assert.equal((await b.get('/api/session')).json.user.showPresence, false)
+  assert.deepEqual(await bobForAlice(), everywhere(null))
+  assert.equal((await b.get('/api/people/alice')).json.presence, null, "while he hides his, he sees no one's")
+  await b.post('/api/account/presence', { show: true })
+  await a.post('/api/account/presence', { show: false })
+  assert.deepEqual(await bobForAlice(), everywhere(null))
+  assert.equal((await b.get('/api/people/alice')).json.presence, null)
+  await a.post('/api/account/presence', { show: true })
+  assert.equal((await b.get('/api/people/alice')).json.presence.online, true)
+  assert.equal((await a.post('/api/account/presence', { show: 'no' })).status, 400)
+
+  // A block hides it both ways.
+  await b.post('/api/friends/block', { userId: a.id })
+  assert.deepEqual([(await b.get('/api/people/alice')).json.presence, (await b.get('/api/friends')).json.blocked[0].presence], [null, null])
+  assert.equal((await a.get('/api/people/bob')).status, 404)
+  assert.deepEqual((await a.get('/api/chats')).json.chats.map((x) => x.userId), [])
+})
+
+/** Record every libSQL execute() in this process (sql and rows changed) until the test ends. */
+function watchExecutes(t) {
+  const probe = createClient({ url: ':memory:' })
+  const proto = Object.getPrototypeOf(probe)
+  probe.close()
+  const execute = proto.execute
+  const seen = []
+  proto.execute = async function (statement, args) {
+    const result = await execute.call(this, statement, args)
+    seen.push({ sql: typeof statement === 'string' ? statement : statement.sql, rowsAffected: result.rowsAffected })
+    return result
+  }
+  t.after(() => {
+    proto.execute = execute
+  })
+  return seen
+}
+
+test('online status: activity is written at most once a minute, however many requests an open tab makes', async (t) => {
+  let clock = Date.parse('2026-11-20T10:00:00.000Z')
+  const s = await startServer({ now: () => clock })
+  t.after(s.close)
+  const t0 = clock
+  const a = await s.user('alice@example.com') // seen at 10:00
+  const seen = watchExecutes(t)
+  const writes = () => seen.filter((x) => /UPDATE users SET last_seen_at/.test(x.sql))
+  const lastSeen = async () => (await s.repo.getUserById(a.id)).lastSeenAt
+
+  for (let i = 0; i < 10; i++) {
+    clock += 5_000 // a request every 5 seconds for 50 seconds
+    assert.equal((await a.get('/api/chats/unread')).status, 200)
+  }
+  assert.deepEqual([writes().length, await lastSeen()], [0, new Date(t0).toISOString()], 'no writes within the minute')
+  clock = t0 + 60_000
+  await a.get('/api/chats/unread')
+  assert.deepEqual([writes().length, await lastSeen()], [1, new Date(clock).toISOString()], 'a minute on: one write')
+
+  // Several requests at once when a minute is up: the update itself checks, so only one of them changes it.
+  clock += 60_000
+  seen.length = 0
+  await Promise.all(Array.from({ length: 5 }, () => a.get('/api/chats/unread')))
+  assert.deepEqual([writes().reduce((n, x) => n + x.rowsAffected, 0), await lastSeen()], [1, new Date(clock).toISOString()])
+})
+
+// ---------------------------------------------------------------- profile details and photos
+
+test('profile details: company, role and college are cleaned and checked, and shown wherever the person appears', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const admin = await s.user('owner@example.com', { role: 'admin' })
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com')
+
+  const saved = await b.post('/api/account/profile', { company: '  Globex   Corp ', jobTitle: 'Senior\n\tSDE', college: 'State University of Springfield' })
+  assert.deepEqual(saved.json, { company: 'Globex Corp', jobTitle: 'Senior SDE', college: 'State University of Springfield' })
+  for (const [body, field] of [
+    [{ company: 'x'.repeat(101) }, 'company'],
+    [{ jobTitle: 'Engineer‮' }, 'jobTitle'],
+    [{ jobTitle: '​' }, 'jobTitle'],
+    [{ college: 42 }, 'college'],
+    [{ company: 'Fine', college: null }, 'college'],
+  ]) {
+    const res = await b.post('/api/account/profile', body)
+    assert.deepEqual([res.status, res.json.field], [400, field], JSON.stringify(body))
+  }
+  assert.equal((await b.post('/api/account/profile', { company: 'y'.repeat(100) })).status, 200, '100 characters are fine')
+  // Details left out stay as they are; '' removes one.
+  assert.deepEqual((await b.post('/api/account/profile', { company: 'Globex Corp', jobTitle: '' })).json, {
+    company: 'Globex Corp', jobTitle: '', college: 'State University of Springfield',
+  })
+
+  const details = { avatarVersion: 0, company: 'Globex Corp', jobTitle: '', college: 'State University of Springfield' }
+  const pick = (p) => ({ avatarVersion: p.avatarVersion, company: p.company, jobTitle: p.jobTitle, college: p.college })
+  assert.deepEqual(pick((await b.get('/api/session')).json.user), details, 'the session')
+  assert.deepEqual(pick((await c.get('/api/people/bob')).json), details, 'the profile, for anyone signed in')
+  assert.deepEqual(pick((await c.get('/api/people?q=bob')).json.people[0]), details, 'search results')
+  assert.deepEqual(pick((await a.get('/api/friends')).json.following[0]), details, 'follow lists')
+  assert.deepEqual(pick((await a.get('/api/chats')).json.chats[0]), details, 'the chat list')
+  assert.deepEqual(pick((await a.get(`/api/chats/${b.id}`)).json.person), details, 'the conversation')
+  assert.deepEqual(pick((await a.get(`/api/friends/${b.id}/applications`)).json.owner), details, 'their applications')
+  assert.deepEqual(pick((await admin.get('/api/admin/users')).json.users.find((u) => u.id === b.id)), details, 'the admin list')
+  // Someone Bob blocked can't see them: for her, he doesn't exist.
+  await b.post('/api/friends/block', { userId: c.id })
+  assert.equal((await c.get('/api/people/bob')).status, 404)
+  assert.deepEqual((await c.get('/api/people?q=globex')).json.people, [])
+})
+
+test('people search also finds people by company and college', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  const b = await s.user('bob@example.com')
+  const c = await s.user('carol@example.com')
+  await b.post('/api/account/profile', { company: 'Initech', jobTitle: 'Analyst', college: 'Shelbyville Institute of Technology' })
+  await c.post('/api/account/profile', { company: 'Initrode', college: 'Ogdenville College' })
+  const find = async (who, q) => (await who.get(`/api/people?q=${encodeURIComponent(q)}`)).json.people.map((p) => p.username)
+  assert.deepEqual(await find(a, 'INITECH'), ['bob'], 'company, in any case')
+  assert.deepEqual(await find(a, 'init'), ['bob', 'carol'])
+  assert.deepEqual(await find(a, 'ville'), ['bob', 'carol'], 'college, anywhere in it')
+  assert.deepEqual(await find(a, 'ogdenville college'), ['carol'])
+  assert.deepEqual(await find(a, 'tech%'), [], '% is still no wildcard')
+  await b.post('/api/friends/block', { userId: a.id })
+  assert.deepEqual(await find(a, 'init'), ['carol'], 'never someone who blocked you')
+})
+
+test('profile photos: JPG, PNG or WebP up to 512 KB; replaced or removed; cached by version; hidden from people the owner blocked', async (t) => {
+  const s = await startServer()
+  t.after(s.close)
+  const [a, b] = await chatPair(s)
+  const c = await s.user('carol@example.com')
+  const put = (who, type, bytes) => who.request('/api/account/avatar', { method: 'PUT', body: { type, data: Buffer.from(bytes).toString('base64') } })
+  const png = fakeFile('image/png', 512 * 1024)
+
+  for (const [type, bytes, why] of [
+    ['image/gif', Buffer.from('GIF89a and the rest'), 'a GIF'],
+    ['image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'an SVG'],
+    ['image/jpeg', png.subarray(0, 2000), 'a PNG called a JPEG'],
+    ['image/png', asWebPage(png.subarray(0, 2000)), 'a web page called a PNG'],
+  ]) {
+    assert.equal((await put(b, type, bytes)).status, 400, why)
+  }
+  assert.equal((await b.request('/api/account/avatar', { method: 'PUT', body: { type: 'image/png', data: 'not base64!' } })).status, 400)
+  assert.equal((await put(b, 'image/png', fakeFile('image/png', 512 * 1024 + 1))).status, 413, 'over 512 KB')
+  assert.equal((await b.get('/api/session')).json.user.avatarVersion, 0, 'nothing stored')
+
+  // Stored (512 KB exactly): a version, shown to anyone signed in, served as its type and cached for a year.
+  const first = (await put(b, 'image/png', png)).json.avatarVersion
+  assert.ok(Number.isSafeInteger(first) && first > 0, String(first))
+  assert.equal((await c.get('/api/people/bob')).json.avatarVersion, first)
+  const photo = await c.bytes(`/api/avatars/${b.id}?v=${first}`)
+  assert.deepEqual([photo.status, photo.buffer.equals(png)], [200, true])
+  assert.deepEqual(
+    ['content-type', 'x-content-type-options', 'content-disposition', 'cache-control'].map((h) => photo.headers.get(h)),
+    ['image/png', 'nosniff', 'inline', 'private, max-age=31536000, immutable'],
+  )
+  assert.equal((await c.bytes(`/api/avatars/${b.id}?v=1`)).headers.get('cache-control'), 'no-store', 'under an old version: sent, not cached')
+
+  // Replaced: a new version with the new picture.
+  const jpeg = fakeFile('image/jpeg', 3000)
+  const second = (await put(b, 'image/jpeg', jpeg)).json.avatarVersion
+  assert.notEqual(second, first)
+  const replaced = await a.bytes(`/api/avatars/${b.id}?v=${second}`)
+  assert.deepEqual([replaced.headers.get('content-type'), replaced.buffer.equals(jpeg)], ['image/jpeg', true])
+  assert.equal((await put(a, 'image/webp', fakeFile('image/webp', 1000))).status, 200, 'WebP too')
+
+  // Signed-in people only; nobody's photo for someone they blocked; 404 without one.
+  assert.equal((await s.browser().bytes(`/api/avatars/${b.id}?v=${second}`)).status, 401)
+  await b.post('/api/friends/block', { userId: c.id })
+  assert.equal((await c.bytes(`/api/avatars/${b.id}?v=${second}`)).status, 404, 'blocked')
+  assert.equal((await a.bytes(`/api/avatars/${b.id}?v=${second}`)).status, 200)
+  assert.deepEqual((await b.del('/api/account/avatar')).json, { avatarVersion: 0 })
+  assert.equal((await a.bytes(`/api/avatars/${b.id}?v=${second}`)).status, 404, 'removed')
+  assert.equal((await a.get('/api/people/bob')).json.avatarVersion, 0)
 })

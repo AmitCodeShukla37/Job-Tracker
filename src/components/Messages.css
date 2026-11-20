@@ -141,6 +141,25 @@
 .chat-person-name {
   font-weight: 600;
 }
+/* "@bob · Online" (or "Last seen ..."): one line under the name. */
+.chat-person-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+.chat-person-sub > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-person-sub > * + *::before {
+  content: '·';
+  margin-right: 6px;
+  color: var(--muted);
+}
 
 .chat-log {
   display: flex;
@@ -246,6 +265,90 @@ textarea.input.chat-input {
 .chat-hint.is-error {
   color: var(--danger);
 }
+.chat-hint-action {
+  font-size: inherit;
+}
+
+/* ---------- your files: under the conversations, and the dialog it opens ---------- */
+.chat-files-entry {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: auto; /* at the bottom of the pane, however short the list */
+  padding: 12px 18px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+}
+.chat-files-entry:hover {
+  background: var(--surface-hover);
+}
+.chat-files-entry > svg {
+  flex: none;
+  color: var(--muted);
+}
+.chat-files-entry-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.chat-files-entry-title {
+  font-weight: 600;
+}
+.chat-files-entry-text > .muted {
+  font-size: 12px;
+}
+.chat-usage {
+  display: grid;
+  gap: 6px;
+}
+.chat-usage-bar {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
+.chat-usage > .muted {
+  font-size: 13px;
+}
+.chat-files-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chat-files-item {
+  display: flex;
+  flex-wrap: wrap; /* on a phone the button goes under the name */
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.chat-files-item > svg {
+  flex: none;
+  color: var(--muted);
+}
+.chat-files-text {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13px;
+}
+.chat-files-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-files-item > .btn {
+  flex: none;
+  margin-left: auto;
+}
 
 @media (max-width: 760px) {
   .card.chat-page {
@@ -295,8 +398,15 @@ textarea.input.chat-input {
   transition: opacity 0.12s;
 }
 .chat-msg:hover .chat-msg-menu,
-.chat-msg:focus-within .chat-msg-menu {
-  opacity: 1;
+.chat-msg:focus-within .chat-msg-menu,
+.chat-msg-menu.is-open {
+  opacity: 1; /* open: stays visible after the pointer leaves, even where a click doesn't focus the button */
+}
+/* An open menu above the messages after it, even while it fades in (the fade makes the ⋯ wrapper a
+   stacking context), so their hidden ⋯ buttons can't sit on top of it and take its clicks. The same
+   layer as pop-up menus (index.css), so it also stays above the sticky top bar. */
+.chat-msg-menu.is-open {
+  z-index: 30;
 }
 @media (hover: none) {
   .chat-msg-menu {
@@ -313,6 +423,23 @@ textarea.input.chat-input {
   background: none;
   color: var(--muted);
   font-style: italic;
+}
+/* Text that failed the server's integrity check: like a deleted message, muted, but marked with a warning. */
+.chat-bubble.is-unverified,
+.chat-msg.mine .chat-bubble.is-unverified,
+.chat-msg.theirs .chat-bubble.is-unverified {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--muted);
+}
+.chat-bubble.is-unverified > svg,
+.chat-image-wait.is-unverified > svg,
+.chat-file-error.is-unverified > svg {
+  flex: none;
+  color: var(--warn-ink);
 }
 .chat-bubble.is-jumbo,
 .chat-msg.mine .chat-bubble.is-jumbo,
@@ -389,6 +516,18 @@ textarea.input.chat-input {
 }
 .chat-file-error {
   color: var(--danger);
+}
+/* A file that failed the server's integrity check (see .chat-bubble.is-unverified). */
+.chat-image-wait.is-unverified {
+  gap: 6px;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+.chat-file-error.is-unverified {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
 }
 .chat-viewer .modal-body {
   display: grid;
