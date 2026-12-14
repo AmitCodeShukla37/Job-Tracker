@@ -31,7 +31,9 @@ import {
 import { createUsernameIndex } from './bloom.js'
 import { pepperFingerprint } from './config.js'
 import { createMessageBox } from './crypto.js'
+import { awayEmail, verifyEmail } from './mail.js'
 import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
+import { pickSuggestions } from './suggest.js'
 
 export const SESSION_COOKIE = 'jt_session'
 export const SESSION_DAYS = 14
@@ -41,6 +43,17 @@ const MAX_ITEMS_PER_WRITE = 5000
 const MAX_STATUSES = 100
 const MAX_CONCURRENT_HASHES = 4
 const MINUTE = 60 * 1000
+const DAY = 24 * 60 * MINUTE
+/** Someone who hasn't been active for this long, with new unread messages, gets an email (once per time away). */
+export const AWAY_MS = 15 * MINUTE
+/** How often the away-emails are looked for, at most (whichever server instance gets there first). */
+const AWAY_CHECK_EVERY_MS = MINUTE
+const VERIFY_LINK_HOURS = 24
+/** The bell shows an accepted follow request for this long. */
+const ACCEPTED_SHOWN_DAYS = 14
+/** How many suggestions one request returns: a few to show, the rest to fill in as people are followed or dismissed. */
+const SUGGESTIONS_PER_REQUEST = 8
+const iso = (ms) => new Date(ms).toISOString()
 
 export const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -228,6 +241,8 @@ function apiErrorHandler(err, req, res, next) {
  * allowedHosts: host names to answer (blocks DNS rebinding against a server on this computer),
  * or null to skip the check (Vercel only routes requests for the project's own domains).
  * setupToken: lets the first admin be created in the browser with a private link (#setup=...).
+ * mailer: { send({ to, subject, text, html }) } (mail.js), or null when email isn't set up; appUrl: the site's
+ * address, for links in emails. cronSecret: lets a scheduler call GET /api/cron/notifications.
  */
 export function createApp({
   repo,
@@ -238,10 +253,14 @@ export function createApp({
   allowedHosts = LOOPBACK_HOSTS,
   hosted = false,
   setupToken = null,
+  mailer = null,
+  appUrl = null,
+  cronSecret = null,
   limits = {},
   attachmentQuota = 100 * 1024 * 1024, // bytes of files one person may have sent in total
   now = () => Date.now(),
 }) {
+  const canEmail = Boolean(mailer && appUrl)
   const limit = {
     login: { windowMs: 15 * MINUTE, max: 5 }, // failed sign-ins per address
     signup: { windowMs: 60 * MINUTE, max: 5 }, // new accounts per address
@@ -253,6 +272,8 @@ export function createApp({
     attach: { windowMs: 60 * MINUTE, max: 40 }, // files attached per user
     password: { windowMs: 15 * MINUTE, max: 5 }, // wrong current passwords per user
     usernameCheck: { windowMs: 10 * MINUTE, max: 200 }, // username availability checks per address
+    verifyEmail: { windowMs: 60 * MINUTE, max: 5 }, // confirmation emails asked for per user
+    verifyLink: { windowMs: 10 * MINUTE, max: 30 }, // confirmation links tried per address
     ...limits,
   }
   const app = express()
@@ -281,6 +302,7 @@ export function createApp({
     const t = now()
     const user = await repo.sessionUser(tokenHash(token), t)
     if (user) await noteSeen(user, t)
+    if (user && canEmail) inBackground(checkAwayIfDue) // any visit may send the away-emails that are due
     return user
   }
   /**
@@ -302,12 +324,88 @@ export function createApp({
   const publicUser = (u) => ({
     id: u.id, email: u.email, name: u.name, username: u.username, role: u.role, mustChangePassword: u.mustChangePassword, createdAt: u.createdAt,
     ...personDetails(u), showPresence: u.showPresence,
+    notifyBell: u.notifyBell, notifyEmail: u.notifyEmail, emailVerified: u.emailVerified, suggestMe: u.suggestMe,
   })
   const usernames = createUsernameIndex(repo)
   /** 409 for a taken username, with free suggestions. */
   const usernameTaken = async (username) =>
     new HttpError(409, `@${username} is taken. Try another username.`, { field: 'username', suggestions: await usernames.suggest(username) })
-  const signedInBody = async (u) => ({ authenticated: true, user: publicUser(u), hosted, signupsOpen: await signupsOpen() })
+  const signedInBody = async (u) => ({ authenticated: true, user: publicUser(u), hosted, signupsOpen: await signupsOpen(), canEmail })
+
+  // ---------- work that goes on after the reply (sending email) ----------
+  const background = new Set()
+  /**
+   * Run task() without holding up the reply. On Vercel the function is kept alive until it finishes (the
+   * request context's waitUntil, which is what @vercel/functions' waitUntil calls); elsewhere the process
+   * simply keeps running. A failure is logged, never thrown.
+   */
+  function inBackground(task) {
+    const work = Promise.resolve()
+      .then(task)
+      .catch((err) => console.error('Background work failed:', err))
+      .finally(() => background.delete(work))
+    background.add(work)
+    globalThis[Symbol.for('@vercel/request-context')]?.get?.()?.waitUntil?.(work)
+    return work
+  }
+  /** Resolves once nothing is running in the background (tests wait for it). */
+  app.locals.idle = async () => {
+    while (background.size) await Promise.allSettled([...background])
+  }
+
+  // ---------- notification emails for people who are away ----------
+  const mailWarnings = new Set()
+  const mailFailed = (what, err) => {
+    const message = `Could not send ${what}: ${err?.message || err}`
+    if (!mailWarnings.has(message)) console.error(message) // the same failure once, not every minute
+    mailWarnings.add(message)
+  }
+  /**
+   * Email everyone who is due one (only `userId`, when given): someone who hasn't been active for 15 minutes,
+   * has unread messages that came after that, and hasn't been emailed since they were last active. Each
+   * email is claimed in the database before it is sent, so two servers never send the same one; if sending
+   * fails, the claim is undone and a later run tries again. Returns how many were sent.
+   */
+  async function sendAwayEmails(userId = null) {
+    if (!canEmail) return 0
+    const t = now()
+    let sent = 0
+    for (const person of await repo.awayEmailCandidates({ awayBefore: iso(t - AWAY_MS), userId })) {
+      const at = iso(t)
+      if (!(await repo.claimAwayEmail(person.id, at, person.lastSeenAt, person.awayEmailedAt))) continue
+      try {
+        const senders = await repo.unreadSendersSince(person.id, person.lastSeenAt)
+        if (!senders.length) throw new Error('nothing unread any more') // read meanwhile: undo the claim
+        await mailer.send({ to: person.email, ...awayEmail({ name: person.name, senders, appUrl }) })
+        sent++
+      } catch (err) {
+        await repo.releaseAwayEmail(person.id, at, person.awayEmailedAt).catch(() => {})
+        if (err?.message !== 'nothing unread any more') mailFailed('a notification email', err)
+      }
+    }
+    return sent
+  }
+  let lastAwayCheck = 0
+  /** sendAwayEmails() at most once a minute across all server instances (a lease in the database). */
+  async function checkAwayIfDue() {
+    const t = now()
+    if (t - lastAwayCheck < AWAY_CHECK_EVERY_MS) return 0
+    lastAwayCheck = t
+    if (!(await repo.claimLease('awayEmails', iso(t), iso(t - AWAY_CHECK_EVERY_MS)))) return 0
+    return sendAwayEmails()
+  }
+  // For the server on your computer (a timer) and for tests.
+  app.locals.checkAwayEmails = checkAwayIfDue
+  app.locals.sendAwayEmails = sendAwayEmails
+
+  /** Email `user` a link that confirms their address (their older links stop working). */
+  async function sendVerification(user) {
+    const token = randomBytes(32).toString('base64url')
+    const t = now()
+    await repo.createEmailToken(tokenHash(token), user.id, user.email, iso(t), iso(t + VERIFY_LINK_HOURS * 60 * MINUTE))
+    const link = `${appUrl}/#verify=${token}` // after "#": never sent to the server's logs
+    await mailer.send({ to: user.email, ...verifyEmail({ name: user.name, link, hours: VERIFY_LINK_HOURS }) })
+  }
 
   // ---------- the pepper ----------
   let verifiedFingerprint = null
@@ -521,6 +619,8 @@ export function createApp({
       if (!user) throw await accountConflict(email, username)
       await repo.recordFirstFingerprint(pepperFingerprint(pepper))
       if (!(await startSession(req, res, user, passwordHash, t))) return res.json({ authenticated: false })
+      // Nothing is emailed to an address until its owner confirms it: send the link now.
+      if (canEmail) inBackground(() => sendVerification(user).catch((err) => mailFailed('a confirmation email', err)))
       res.json(await signedInBody(user))
     })
   })
@@ -560,6 +660,29 @@ export function createApp({
     if (token) await repo.deleteSession(tokenHash(token))
     res.set('Set-Cookie', sessionCookie('', 0, isSecure(req)))
     res.status(204).end()
+  })
+
+  /** A link from a confirmation email (#verify=<token>): signed in or not, the token alone proves the address. */
+  api.post('/verify-email', async (req, res) => {
+    const token = req.body?.token
+    if (typeof token !== 'string' || token.length < 20 || token.length > 200) throw new HttpError(400, 'This confirmation link is not valid.')
+    await countAttempt(res, `verify-link:${req.ip || 'unknown'}`, limit.verifyLink, now())
+    const email = await repo.useEmailToken(tokenHash(token.trim()), iso(now()))
+    if (!email) {
+      throw new HttpError(400, 'This confirmation link has expired or was already used. Ask for a new one in Account → Notifications.')
+    }
+    res.json({ ok: true, email })
+  })
+
+  /**
+   * For a scheduler (Vercel Cron, or a free one like cron-job.org) every few minutes, so away-emails go out
+   * even while nobody is using the site: needs "Authorization: Bearer <CRON_SECRET>".
+   */
+  api.get('/cron/notifications', async (req, res) => {
+    if (!cronSecret) throw new HttpError(404, 'Not found.')
+    const given = /^Bearer (.+)$/.exec(req.get('authorization') || '')?.[1] ?? ''
+    if (!sha256(given).equals(sha256(cronSecret))) throw new HttpError(401, 'Not allowed.')
+    res.json({ emailed: await sendAwayEmails() })
   })
 
   // ---------- everything below requires a session ----------
@@ -642,6 +765,72 @@ export function createApp({
     if (typeof req.body?.show !== 'boolean') throw new HttpError(400, 'Invalid request.')
     await repo.setShowPresence(req.user.id, req.body.show)
     res.json({ showPresence: req.body.show })
+  })
+
+  /** The bell and the away-email: { bell?: boolean, email?: boolean }. */
+  api.post('/account/notifications', async (req, res) => {
+    const { bell, email } = req.body ?? {}
+    const flag = (value) => value === undefined || typeof value === 'boolean'
+    if (!flag(bell) || !flag(email) || (bell === undefined && email === undefined)) throw new HttpError(400, 'Invalid request.')
+    res.json(await repo.setNotifySettings(req.user.id, { bell, email }))
+  })
+
+  /** Email a link that confirms your address (needed before any notification email is sent to it). */
+  api.post('/account/email/verify', async (req, res) => {
+    if (!canEmail) throw new HttpError(503, "This server isn't set up to send email yet, so your address can't be confirmed.")
+    if (req.user.emailVerified) return res.json({ verified: true, email: req.user.email })
+    await countAttempt(res, `verify-email:${req.user.id}`, limit.verifyEmail, now())
+    try {
+      await sendVerification(req.user)
+    } catch (err) {
+      mailFailed('a confirmation email', err)
+      throw new HttpError(502, "The confirmation email couldn't be sent. Try again in a while.")
+    }
+    res.json({ sent: true, email: req.user.email })
+  })
+
+  /** Whether you may be suggested to other people ("Suggested for you"): { show: boolean }. */
+  api.post('/account/suggest-me', async (req, res) => {
+    if (typeof req.body?.show !== 'boolean') throw new HttpError(400, 'Invalid request.')
+    await repo.setSuggestMe(req.user.id, req.body.show)
+    res.json({ suggestMe: req.body.show })
+  })
+
+  // ---------- notifications (the bell) ----------
+  /**
+   * { enabled, items, unseen, unreadMessages, requests }. items, newest first: unread messages by sender
+   * (who and how many, never what), follow requests waiting for you, and your requests accepted in the last
+   * two weeks. unseen: how many came since you last opened the bell. unreadMessages and requests are
+   * counted even with the bell off (for the navigation badges).
+   */
+  api.get('/notifications', async (req, res) => {
+    const me = req.user
+    const found = await repo.notifications(me.id, { acceptedSince: iso(now() - ACCEPTED_SHOWN_DAYS * DAY) })
+    const items = !me.notifyBell
+      ? []
+      : [
+          ...found.messages.map((n) => ({ id: `message:${n.person.userId}`, type: 'message', ...n })),
+          ...found.requests.map((n) => ({ id: `request:${n.person.userId}`, type: 'request', ...n })),
+          ...found.accepted.map((n) => ({ id: `accepted:${n.person.userId}`, type: 'accepted', ...n })),
+        ]
+          .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+          .slice(0, 30)
+    const seenAt = me.notificationsSeenAt
+    res.json({
+      enabled: me.notifyBell,
+      items,
+      seenAt,
+      unseen: items.filter((n) => !seenAt || n.at > seenAt).length,
+      unreadMessages: found.unreadMessages,
+      requests: found.requestCount,
+    })
+  })
+
+  /** The bell was opened: everything in it until now counts as seen. */
+  api.post('/notifications/seen', async (req, res) => {
+    const at = iso(now())
+    await repo.markNotificationsSeen(req.user.id, at)
+    res.json({ seenAt: at })
   })
 
   /** Your company, role and college, all optional: { company, jobTitle, college }; '' removes one. */
@@ -772,6 +961,27 @@ export function createApp({
     })
   })
   api.use('/people', people)
+
+  // ---------- "Suggested for you" ----------
+  // Shows what search shows (name, username, details, photo) and is limited the same way, so it can't be
+  // used to collect everyone's details any faster.
+  const suggestions = express.Router()
+  suggestions.use(requireUsername)
+
+  /** A fresh random pick each time: { people: [{ userId, username, name, details..., reason }] }. */
+  suggestions.get('/', async (req, res) => {
+    await countAttempt(res, `people:${req.user.id}`, limit.people, now())
+    const candidates = await repo.suggestionCandidates(req.user.id)
+    res.json({ people: pickSuggestions(candidates, { count: SUGGESTIONS_PER_REQUEST, now: now() }) })
+  })
+
+  /** "Not interested": never suggest this person to you again. Answers the same whoever the id belongs to. */
+  suggestions.post('/dismiss', async (req, res) => {
+    const id = readUserId(req.body?.userId)
+    if (id !== req.user.id) await repo.dismissSuggestion(req.user.id, id, iso(now()))
+    res.json({ ok: true })
+  })
+  api.use('/suggestions', suggestions)
 
   const friends = express.Router()
   friends.use(requireUsername)
@@ -973,6 +1183,8 @@ export function createApp({
       }
       throw new HttpError(403, `You can message @${other.username} when one of you follows the other.`, { canMessage: false })
     }
+    // If they've been away for 15 minutes already, they get their email now rather than at the next check.
+    if (canEmail) inBackground(() => sendAwayEmails(other.id))
     res.json({ message })
   })
 

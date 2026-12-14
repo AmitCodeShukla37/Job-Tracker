@@ -8,7 +8,8 @@ import { DataPanel } from './DataPanel.jsx'
 import { Icon } from './Icon.jsx'
 import { JobForm } from './JobForm.jsx'
 import { JobList } from './JobList.jsx'
-import { MessagesPage, useUnreadMessages } from './Messages.jsx'
+import { MessagesPage } from './Messages.jsx'
+import { NotificationBell, useNotifications } from './Notifications.jsx'
 import { PeoplePage, usePeople } from './People.jsx'
 import { ProfileHeader, plural } from './Person.jsx'
 import { PersonPage } from './PersonPage.jsx'
@@ -16,6 +17,7 @@ import { Pipeline } from './Pipeline.jsx'
 import Profile from './Profile.jsx'
 import { QuickCheck } from './QuickCheck.jsx'
 import { StatusManager } from './StatusManager.jsx'
+import { Suggestions } from './Suggestions.jsx'
 
 // Where the earlier browser-only version kept its data. Whoever signs in on this browser is offered
 // it, and on a shared computer it may be someone else's: so it is removed once imported (or once
@@ -41,6 +43,9 @@ function readBrowserData(userId) {
 // When the People lists couldn't be loaded at all (a network blip, a server hiccup), they are tried
 // again by themselves, waiting longer each time: the follower counts and the requests badge need them.
 const PEOPLE_RETRY_DELAYS = [5000, 15000, 60000] // ms; then once a minute
+
+/** Everyone already on your lists (followed, asked, blocked): not shown among the suggestions. */
+const knownIds = (lists) => new Set(lists ? [...lists.following, ...lists.requested, ...lists.blocked].map((p) => p.userId) : [])
 
 /**
  * A main navigation entry. badge: a count that needs attention (shown when > 0); badgeText says what
@@ -75,13 +80,15 @@ function NavItem({ icon, label, current, badge = 0, badgeText = '', onClick }) {
  *  { name: 'profile' }                     your profile overview
  *  { name: 'account' }                     name, username, email, password
  *  { name: 'admin' }                       admins only
+ * notice: { kind, text } to show above every page (e.g. the outcome of an email confirmation link); onDismissNotice.
  */
-export function Dashboard({ session }) {
+export function Dashboard({ session, notice = null, onDismissNotice }) {
   const { user, backend, api } = session
   const isAdmin = user.role === 'admin'
   const { loading, jobs, statuses, error, clearError, actions } = useJobStore(backend)
   const people = usePeople(api, () => session.refresh().catch(() => {}))
-  const messages = useUnreadMessages(api)
+  const notifications = useNotifications(api) // the bell, and the unread-messages badge
+  const unreadMessages = notifications.unreadMessages
   const [page, setPage] = useState({ name: 'dashboard' })
   const [editing, setEditing] = useState(null) // { jobId } to edit, { prefill } to add
   const [panel, setPanel] = useState(null) // 'statuses' | 'data'
@@ -108,6 +115,22 @@ export function Dashboard({ session }) {
     const t = setTimeout(() => setToast(''), 2500)
     return () => clearTimeout(t)
   }, [toast])
+
+  // The tab's title shows how many notifications are new, so they're noticed from another tab too.
+  const unseen = notifications.enabled ? notifications.unseen : 0
+  useEffect(() => {
+    document.title = unseen > 0 ? `(${unseen > 9 ? '9+' : unseen}) ReferBuddy` : 'ReferBuddy'
+    return () => {
+      document.title = 'ReferBuddy'
+    }
+  }, [unseen])
+
+  // A follow request came in (or was withdrawn) since the People lists loaded: reload them for the badge.
+  const requestsNow = notifications.requests
+  const listedRequests = people.lists ? people.lists.requests.length : null
+  useEffect(() => {
+    if (listedRequests !== null && requestsNow !== listedRequests) reloadPeople()
+  }, [requestsNow]) // only when the server's count changes, not every time the lists do
 
   // Retry while the lists are missing; once they load, peopleFailed turns false and this stops.
   useEffect(() => {
@@ -146,6 +169,19 @@ export function Dashboard({ session }) {
     setPage((cur) => ({ name: 'person', person: { userId, username, name, avatarVersion, company, jobTitle, college }, back: cur }))
   const updatePage = (changes) => setPage((cur) => ({ ...cur, ...changes }))
   const openChat = (person) => setPage({ name: 'messages', chatWith: person?.userId ?? null })
+
+  /** A notification in the bell: go to what it is about. */
+  function openNotification(item) {
+    if (item.type === 'message') openChat(item.person)
+    else if (item.type === 'request') openPeople('requests')
+    else openPerson(item.person)
+  }
+  /** Saves the bell / away-email settings, then asks for the notifications again (the bell may appear or go). */
+  async function changeNotifications(changes) {
+    const saved = await session.changeNotifications(changes)
+    notifications.refresh()
+    return saved
+  }
 
   const openJob = (job) => setEditing({ jobId: job.id })
   const addJob = (prefill = {}) => setEditing({ prefill })
@@ -254,6 +290,7 @@ export function Dashboard({ session }) {
                 </button>
               </>
             )}
+            <NotificationBell notifications={notifications} onOpen={openNotification} onSettings={() => goTo('account')} />
             <AccountMenu user={user} signingOut={signingOut} onAccount={() => goTo('account')} onSignOut={signOut} />
           </div>
         </div>
@@ -271,8 +308,8 @@ export function Dashboard({ session }) {
             icon="chat"
             label="Messages"
             current={page.name === 'messages'}
-            badge={messages.unread}
-            badgeText={plural(messages.unread, 'unread message')}
+            badge={unreadMessages}
+            badgeText={plural(unreadMessages, 'unread message')}
             onClick={() => openChat(null)}
           />
           <NavItem icon="user" label="Profile" current={page.name === 'profile'} onClick={() => goTo('profile')} />
@@ -281,6 +318,16 @@ export function Dashboard({ session }) {
       </header>
 
       <main ref={mainRef} className="container content" tabIndex={-1}>
+        {notice && (
+          <div className={`alert banner ${notice.kind === 'error' ? 'alert-error' : notice.kind === 'success' ? 'alert-success' : ''}`} role="status">
+            <span>{notice.text}</span>
+            {onDismissNotice && (
+              <button type="button" className="btn btn-sm" onClick={onDismissNotice}>
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
         {signOutError && (
           <div className="alert alert-error banner" role="alert">
             <span>{signOutError}</span>
@@ -347,6 +394,7 @@ export function Dashboard({ session }) {
                 </span>
               </div>
             )}
+            <Suggestions api={api} onOpenPerson={openPerson} onFollowed={reloadPeople} hide={knownIds(people.lists)} compact />
             {loading ? (
               <div className="card loading" role="status">
                 Loading your jobs…
@@ -382,6 +430,7 @@ export function Dashboard({ session }) {
             onQuery={(query) => updatePage({ query })}
             onOpenPerson={openPerson}
             onMessage={openChat}
+            suggestions={<Suggestions api={api} onOpenPerson={openPerson} onFollowed={reloadPeople} hide={knownIds(people.lists)} bare />}
           />
         )}
 
@@ -403,7 +452,7 @@ export function Dashboard({ session }) {
             chatWith={page.chatWith ?? null}
             onChatWith={(userId) => setPage({ name: 'messages', chatWith: userId })}
             onOpenPerson={openPerson}
-            onUnread={messages.set}
+            onUnread={notifications.setUnreadMessages}
           />
         )}
 
@@ -434,6 +483,10 @@ export function Dashboard({ session }) {
             onChangeUsername={session.changeUsername}
             onChangePassword={session.changePassword}
             onChangePresence={session.changePresence}
+            canEmail={session.canEmail}
+            onChangeNotifications={changeNotifications}
+            onChangeSuggestMe={session.changeSuggestMe}
+            onConfirmEmail={session.confirmEmail}
           />
         )}
 

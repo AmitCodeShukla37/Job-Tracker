@@ -9,6 +9,7 @@ const siteInfo = (s) => ({
   signupsOpen: Boolean(s.signupsOpen),
   setupRequired: Boolean(s.setupRequired),
   webSetup: Boolean(s.webSetup),
+  canEmail: Boolean(s.canEmail), // the server can send email (confirming addresses, away-emails)
 })
 
 /** Company, role and college as the server last saved them ('' when not given). */
@@ -31,6 +32,13 @@ const userFrom = (s) => ({
   ...detailsFrom(s.user),
   avatarVersion: Math.max(0, Number(s.user.avatarVersion) || 0),
   ...(typeof s.user.showPresence === 'boolean' && { showPresence: s.user.showPresence }),
+  // Notification and suggestion settings, once the server reports them (the Account page offers them then).
+  ...(typeof s.user.notifyBell === 'boolean' && {
+    notifyBell: s.user.notifyBell,
+    notifyEmail: s.user.notifyEmail !== false,
+    emailVerified: s.user.emailVerified === true,
+    suggestMe: s.user.suggestMe !== false,
+  }),
 })
 
 /**
@@ -52,8 +60,9 @@ const fieldError = (err) =>
  *  status: 'loading' | 'signedOut' | 'ready' | 'error'
  *  message (when error): why the session couldn't be read; retry() tries again
  *  user (when ready): { id, email, name, username, role: 'admin' | 'user', mustChangePassword, createdAt, hosted,
- *                       company, jobTitle, college, avatarVersion, showPresence? }
- *  hosted: running online; signupsOpen: anyone can create an account
+ *                       company, jobTitle, college, avatarVersion, showPresence?,
+ *                       notifyBell?, notifyEmail?, emailVerified?, suggestMe? }
+ *  hosted: running online; signupsOpen: anyone can create an account; canEmail: the server can send email
  *  setupRequired: no admin account exists yet; webSetup: the private setup link can create one
  *  notice: a message for the sign-in screen
  *  backend, api (when ready): the signed-in person's jobs, and fetch for everything else
@@ -258,6 +267,35 @@ export function useSession() {
     return saved
   }, [])
 
+  /** { bell?, email? }: turn the bell or the away-email on or off. Resolves to { notifyBell, notifyEmail } as saved. */
+  const changeNotifications = useCallback(async (changes) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/notifications', { method: 'POST', body: changes })
+    const saved = { notifyBell: res?.notifyBell !== false, notifyEmail: res?.notifyEmail !== false }
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, ...saved } } : cur))
+    return saved
+  }, [])
+
+  /** Whether you may be suggested to other people. Resolves to the saved choice. */
+  const changeSuggestMe = useCallback(async (show) => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/suggest-me', { method: 'POST', body: { show } })
+    const saved = res?.suggestMe !== false
+    setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, suggestMe: saved } } : cur))
+    return saved
+  }, [])
+
+  /** Email a confirmation link to your address. Resolves to { sent, verified, email }. */
+  const confirmEmail = useCallback(async () => {
+    const api = clients.current?.api
+    if (!api) throw new Error(SESSION_ENDED)
+    const res = await api('/api/account/email/verify', { method: 'POST', body: {} })
+    if (res?.verified) setState((cur) => (cur.status === 'ready' ? { ...cur, user: { ...cur.user, emailVerified: true } } : cur))
+    return { sent: res?.sent === true, verified: res?.verified === true, email: String(res?.email ?? '') }
+  }, [])
+
   /**
    * Saves { company, jobTitle, college } (each may be ''). Resolves to what the server stored (cleaned up).
    * Rejects with the server's error; a 400 about one of them says which in err.data.field.
@@ -321,6 +359,9 @@ export function useSession() {
     changeName,
     changeUsername,
     changePresence,
+    changeNotifications,
+    changeSuggestMe,
+    confirmEmail,
     changeDetails,
     changePhoto,
     signOut,

@@ -2064,6 +2064,194 @@ button.chip:hover {
   margin-left: 6px;
 }
 
+/* ---------- Notifications: the bell ---------- */
+.bell {
+  position: relative;
+}
+.bell-btn {
+  position: relative;
+}
+.bell-btn .count-badge {
+  top: -5px;
+  right: -5px;
+}
+.account-menu.bell-panel {
+  gap: 0;
+  width: min(360px, calc(100vw - 32px));
+  max-width: none;
+}
+.bell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.bell-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+.bell-head .link-btn {
+  color: var(--accent-text);
+  font-size: 13px;
+}
+.bell-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 2px;
+  max-height: min(420px, 70vh);
+  overflow-y: auto;
+}
+.bell-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.bell-item:hover {
+  background: var(--surface-hover);
+}
+.bell-item.is-new {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.bell-item.is-new:hover {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-hover));
+}
+.bell-text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bell-when {
+  color: var(--muted);
+  font-size: 12px;
+}
+.bell-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.bell-empty {
+  margin: 0;
+  padding: 18px 10px;
+  font-size: 13px;
+  text-align: center;
+}
+.confirmed-email {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ok-ink);
+}
+
+/* ---------- Suggested for you ---------- */
+.suggestions {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.suggestions-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.suggestions-title {
+  margin: 0;
+  font-size: 16px;
+}
+.suggestion-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+.suggestion-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  text-align: center;
+}
+.suggestion-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+.suggestion-open:hover {
+  background: var(--surface-hover);
+}
+.suggestion-open .avatar-lg {
+  margin-bottom: 6px;
+}
+.suggestion-open .person-name,
+.suggestion-handle,
+.suggestion-headline {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.suggestion-handle,
+.suggestion-headline {
+  font-size: 12px;
+}
+.suggestion-reason {
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.suggestion-actions {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  margin-top: auto;
+}
+.suggestion-actions .btn {
+  justify-content: center;
+  width: 100%;
+}
+.suggestions-compact .suggestion-grid {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+.suggestions-compact .avatar-lg {
+  width: 52px;
+  height: 52px;
+  font-size: 22px;
+}
+
 /* ---------- Small screens ---------- */
 @media (max-width: 760px) {
   .hide-sm {
@@ -2259,6 +2447,21 @@ button.chip:hover {
   }
   .account {
     padding-left: 6px;
+  }
+}
+
+/* Phones: the bell's panel spans the width under the top bar (beside the account button it would run off the left edge). */
+@media (max-width: 600px) {
+  .account-menu.bell-panel {
+    position: fixed;
+    top: 58px;
+    left: 16px;
+    right: 16px;
+    width: auto;
+  }
+  .suggestion-grid,
+  .suggestions-compact .suggestion-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

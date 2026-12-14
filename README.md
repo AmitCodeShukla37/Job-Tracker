@@ -13,6 +13,8 @@ Track your job applications and referrals, together with the people you follow. 
 - **People** (see below): search by name, username, company or college, follow, see followers and following, and block.
 - **Profile details and photo**: add your company, role and college, and a photo if you like.
 - **Messages**: chat with anyone you follow or who follows you, and see whether they're **online**. Messages and files are stored encrypted.
+- **Notifications**: a bell (top right) for new messages, follow requests and accepted requests, and an email when a message arrives while you're away.
+- **Suggested for you**: a few people to follow on your Dashboard and the People page, so newcomers can find people without knowing their username.
 - **Light or dark**: choose Light, Dark or Automatic (follows your device) in the account menu or Account → Appearance. The choice is saved in this browser.
 - **Admin mode** for the site owner: add and delete users, reset passwords, open or close sign-ups.
 - **Backup**: export JSON or CSV, import or merge a JSON backup.
@@ -50,6 +52,23 @@ Track your job applications and referrals, together with the people you follow. 
 - Edits and deletions reach the other person's open conversation within a few seconds, like new messages.
 - If neither of you follows the other any more, the conversation stays readable but nobody can send until one of you follows again. Blocking hides it from both of you. Deleting an account deletes its messages.
 - Only the two of you can read a conversation in the app; the admin can't. Every message and file is stored encrypted and sealed (see [Security](#security)). One that was changed, made up or moved around in the database shows as *This message couldn't be verified* instead of its text, and such a file isn't handed out.
+
+## Notifications
+
+- The **bell** (top right) shows new messages (one line per person, with how many), follow requests waiting for you and requests that were accepted (for 14 days). The number on it counts what's new since you last opened it. It updates every 30 seconds while ReferBuddy is open, and the tab title shows the same number.
+- **Away emails**: when someone messages you and you haven't had ReferBuddy open for **15 minutes**, you get **one** email saying who wrote and how many messages, never what they wrote. No more emails come until you open ReferBuddy again.
+- Emails go only to a **confirmed** address: new accounts get a confirmation link (valid 24 hours); others use **Account → Notifications → Send confirmation link**. Changing your email needs a new confirmation.
+- Both are yours to turn off in **Account → Notifications** (*Show notifications*, *Email me when I'm away*).
+- Emails need the email settings (see [Settings](#settings)). Without them the email options are hidden and everything else works. On your computer, `npm run dev` prints emails in the terminal instead of sending them.
+
+## Suggested for you
+
+- Your Dashboard and the top of the People page suggest people you might want to follow, a few at a time. **Show others** brings a new set, and each visit picks again.
+- The picks are random, but some people are more likely to come up: people who follow you, people followed by people you follow, people at your company or from your college, new members and people active this week.
+- **Follow** or **Not interested** and that person isn't suggested to you again.
+- Never suggested: you, people you already follow or have asked to follow, people asking to follow you, and anyone either of you has blocked.
+- Suggestions show only what anyone could already find by searching (name, username, company, role, college, photo). Who follows whom stays private.
+- **Account → Suggestions → Suggest me to others** (on to begin with): turn it off and you're never suggested to anyone. People can still find you by search.
 
 ## Online status
 
@@ -100,6 +119,10 @@ For everyday use, run `npm run build` once (and after each update), then `npm st
    - `JOB_TRACKER_SETUP_TOKEN` set to the second value.
 5. **Redeploy.** In **Deployments**, open the **⋯** menu on the latest one and choose **Redeploy**.
 6. **Create your admin login.** Open `https://<your-project>.vercel.app/#setup=<the setup token>` once and choose your name, username, email and password. The token stays in your browser (the part after `#` is never sent to the server's logs), and the page clears it from the address bar. The link stops working once an admin exists.
+
+7. **Emails (optional).** For confirmation and "you have messages" emails, add the email settings below (for example a Gmail address with an [app password](https://myaccount.google.com/apppasswords): `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`), then redeploy. Away emails are sent when a message arrives, and checked whenever someone uses the site. To also catch quiet times, set `CRON_SECRET` and have a free scheduler such as [cron-job.org](https://cron-job.org) call `https://<your-project>.vercel.app/api/cron/notifications` every 5 minutes with the header `Authorization: Bearer <CRON_SECRET>` (Vercel's own free cron runs only once a day).
+
+**Before each deploy, back up the online database** (Turso keeps some point-in-time history too, but don't rely on it alone). Database upgrades only ever add things, so going back to the previous deployment (Vercel's **Instant Rollback**) keeps working.
 
 Every push to GitHub redeploys automatically, and the database is upgraded on the first request after a deploy. Your computer and the online site are separate databases; move jobs with **Data → Backup / Import**.
 
@@ -168,6 +191,10 @@ Put these in `.env` on your computer, or in the Vercel project settings online.
 | `JOB_TRACKER_PEPPER` | both | Password pepper (base64, 32+ bytes; `npm run pepper` makes one), also the source of the message encryption key. Secret; losing it loses passwords and stored messages. |
 | `JOB_TRACKER_SETUP_TOKEN` | optional | Enables the one-time `#setup=` link for creating the first admin (16+ characters). |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | Vercel | Set by the Turso integration. If they're in `.env` on your computer, the local server uses Turso too. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` | optional | The mail server for confirmation and away emails. Port 465 uses TLS from the start; 587 (the default) upgrades with STARTTLS. Or give it all as one `SMTP_URL`, e.g. `smtps://user:pass@smtp.example.com`. |
+| `MAIL_FROM` | with SMTP | Who emails come from, e.g. `ReferBuddy <you@example.com>`. Defaults to `SMTP_USER` when that's an address. |
+| `APP_URL` | optional | The site's address for links in emails. Online it defaults to the Vercel production address; set it if you use your own domain. |
+| `CRON_SECRET` | optional | 16+ random characters (`npm run pepper` makes one). Lets a scheduler call `/api/cron/notifications` to send away emails. |
 | `PORT` | computer | Defaults to 3000 for `npm start` and 5173 for `npm run dev`. |
 | `HOST` | computer | Defaults to this computer only. `0.0.0.0` makes it reachable from other devices; only do that behind HTTPS. |
 | `ALLOWED_HOSTS` | computer | Extra host names to accept besides localhost, comma-separated. |
@@ -188,13 +215,15 @@ api/index.js       the Vercel Function (serves /api/* online)
 vercel.json        Vercel build, routing and security headers
 server/
   index.js         runs it on your computer (Vite middleware in dev, dist/ in production)
-  app.js           API: accounts, sessions, data, people (search, profiles, photos, follows, blocks), messages, online status, admin; security headers and guards
+  app.js           API: accounts, sessions, data, people (search, profiles, photos, follows, blocks, suggestions), messages, notifications, online status, admin; security headers and guards
   db.js            SQLite (libSQL) schema, migrations and every query (all scoped by user)
   crypto.js        encryption at rest for messages and files (AES-256-GCM, key from the pepper)
   bloom.js         the Bloom filter in front of username lookups
   password.js      Argon2id hashing with salt + pepper; temporary passwords
   set-password.js  "npm run set-password" / "set-password:vercel" (the admin login)
-  config.js        settings, .env, pepper and Turso handling
+  config.js        settings, .env, pepper, Turso and email handling
+  mail.js          sending email (SMTP), and the confirmation and away emails
+  suggest.js       picking "Suggested for you"
 src/
   lib/             shared logic (usernames and names, duplicate matching, referrers, statuses, jobs, profile stats, import/export)
   backends/api.js  browser side of the API

@@ -27,6 +27,8 @@ const box = createMessageBox(pepper)
 const memoryDb = () => openDatabase({ url: ':memory:' })
 /** The profile details of someone who hasn't added any. */
 const noDetails = { avatarVersion: 0, company: '', jobTitle: '', college: '' }
+/** A new account's notification and suggestion settings: all on; the email not confirmed yet. */
+const newSettings = { notifyBell: true, notifyEmail: true, emailVerified: false, suggestMe: true }
 /** 'alice@example.com' -> 'Alice' */
 const nameFor = (email) => email.charAt(0).toUpperCase() + email.split('@')[0].slice(1)
 // Windows can keep a just-closed SQLite file locked for a moment; a leftover temp folder is harmless.
@@ -170,7 +172,7 @@ test('before any admin exists: setup is required; the private setup link creates
   assert.equal(ok.status, 200)
   assert.deepEqual(ok.json.user, {
     id: ok.json.user.id, email: 'owner@example.com', name: 'Site Owner', username: 'site_owner', role: 'admin', mustChangePassword: false,
-    createdAt: ok.json.user.createdAt, ...noDetails, showPresence: true,
+    createdAt: ok.json.user.createdAt, ...noDetails, showPresence: true, ...newSettings,
   })
   assert.ok(Date.parse(ok.json.user.createdAt) > 0)
   assert.equal((await b.get('/api/data')).status, 200, 'signed in right away')
@@ -189,7 +191,7 @@ test('sign-up: creates a personal account with a unique username; duplicates, we
   assert.equal(res.status, 200)
   assert.deepEqual(res.json.user, {
     id: res.json.user.id, email: 'alice@example.com', name: 'Alice', username: 'alice.w', role: 'user', mustChangePassword: false,
-    createdAt: res.json.user.createdAt, ...noDetails, showPresence: true,
+    createdAt: res.json.user.createdAt, ...noDetails, showPresence: true, ...newSettings,
   })
   assert.match(res.setCookie, /^jt_session=[A-Za-z0-9_-]{43}; Path=\/api; HttpOnly; SameSite=Strict; Max-Age=1209600$/)
   const sameEmail = await s.browser().signup('alice@example.com', PASSWORD, 'someone_else')
@@ -2026,7 +2028,7 @@ test('migration 10: a version 9 database keeps its people, chats and files; each
   await Promise.all([r1.init(), r2.init()])
   const raw = db.raw()
   const rows = async (sql) => (await raw.execute(sql)).rows.map((r) => Object.values(r))
-  assert.deepEqual(await rows("SELECT value FROM meta WHERE key = 'schemaVersion'"), [['10']])
+  assert.deepEqual(await rows("SELECT value FROM meta WHERE key = 'schemaVersion'"), [[String(MIGRATIONS.length)]])
   assert.deepEqual(
     await rows('SELECT id, company, job_title, college, avatar_version, show_presence, last_seen_at FROM users ORDER BY id'),
     [1, 2, 3].map((id) => [id, '', '', '', 0, 1, null]),
@@ -2629,4 +2631,294 @@ test('profile photos: JPG, PNG or WebP up to 512 KB; replaced or removed; cached
   assert.deepEqual((await b.del('/api/account/avatar')).json, { avatarVersion: 0 })
   assert.equal((await a.bytes(`/api/avatars/${b.id}?v=${second}`)).status, 404, 'removed')
   assert.equal((await a.get('/api/people/bob')).json.avatarVersion, 0)
+})
+
+// ---------------------------------------------------------------- notifications, email and suggestions
+
+/** A mailer that keeps what it is asked to send; `failures` sends fail first. */
+function fakeMailer() {
+  const mailer = { sent: [], tries: 0, failures: 0 }
+  mailer.send = async (mail) => {
+    mailer.tries++
+    if (mailer.failures > 0) {
+      mailer.failures--
+      throw new Error('SMTP is down')
+    }
+    mailer.sent.push(mail)
+  }
+  return mailer
+}
+const APP_URL = 'https://referbuddy.example'
+/** The token in the newest confirmation email to `email`. */
+const confirmToken = (mailer, email) =>
+  /#verify=([A-Za-z0-9_-]+)/.exec(mailer.sent.filter((m) => m.to === email && /Confirm/.test(m.subject)).at(-1)?.text ?? '')?.[1]
+const awayEmails = (mailer) => mailer.sent.filter((m) => !/Confirm/.test(m.subject))
+
+test('notifications: the bell lists unread messages by sender, waiting requests and accepted ones, never message text; opening it marks them seen', async (t) => {
+  let clock = Date.parse('2026-12-01T10:00:00.000Z')
+  const s = await startServer({ now: () => clock })
+  t.after(s.close)
+  const [a, b] = await chatPair(s) // Alice follows Bob
+  const c = await s.user('carol@example.com')
+  clock += 60_000
+  await b.post(`/api/chats/${a.id}`, { body: 'secret plans one' })
+  await b.post(`/api/chats/${a.id}`, { body: 'secret plans two' })
+  clock += 60_000
+  await c.post('/api/friends/request', { userId: a.id }) // Carol asks to follow Alice
+  await a.post('/api/friends/request', { userId: c.id }) // and Alice asks Carol, who accepts
+  clock += 60_000
+  await c.post('/api/friends/respond', { userId: a.id, accept: true })
+
+  let n = (await a.get('/api/notifications')).json
+  assert.equal(JSON.stringify(n).includes('secret plans'), false, 'the bell never carries message text')
+  assert.deepEqual(
+    n.items.map((i) => [i.type, i.person.username, i.count]),
+    [['accepted', 'carol', undefined], ['request', 'carol', undefined], ['message', 'bob', 2], ['accepted', 'bob', undefined]],
+    'newest first',
+  )
+  assert.deepEqual([n.enabled, n.unseen, n.unreadMessages, n.requests], [true, 4, 2, 1])
+
+  // Opening the bell: all seen. Something new afterwards counts again.
+  assert.equal((await a.post('/api/notifications/seen')).status, 200)
+  n = (await a.get('/api/notifications')).json
+  assert.deepEqual([n.items.length, n.unseen], [4, 0])
+  clock += 60_000
+  await b.post(`/api/chats/${a.id}`, { body: 'one more' })
+  n = (await a.get('/api/notifications')).json
+  assert.deepEqual([n.items.find((i) => i.type === 'message').count, n.unseen], [3, 1])
+
+  // Read the chat: its item goes. Answer the request: its item goes.
+  await a.get(`/api/chats/${b.id}`)
+  await a.post('/api/friends/respond', { userId: c.id, accept: true })
+  n = (await a.get('/api/notifications')).json
+  assert.deepEqual(n.items.map((i) => i.type), ['accepted', 'accepted'])
+  assert.deepEqual([n.unreadMessages, n.requests], [0, 0])
+
+  // Turned off: no items, but the counts for the navigation badges stay.
+  assert.deepEqual((await a.post('/api/account/notifications', { bell: false })).json, { notifyBell: false, notifyEmail: true })
+  await b.post(`/api/chats/${a.id}`, { body: 'are you there?' })
+  n = (await a.get('/api/notifications')).json
+  assert.deepEqual([n.enabled, n.items, n.unseen, n.unreadMessages], [false, [], 0, 1])
+  assert.equal((await a.get('/api/session')).json.user.notifyBell, false)
+  assert.equal((await a.post('/api/account/notifications', { bell: 'off' })).status, 400)
+  assert.equal((await a.post('/api/account/notifications', {})).status, 400)
+
+  // A block hides that person's messages from the bell.
+  await a.post('/api/account/notifications', { bell: true })
+  await a.post('/api/friends/block', { userId: b.id })
+  assert.deepEqual((await a.get('/api/notifications')).json.items.filter((i) => i.type === 'message'), [])
+})
+
+test('confirming an email: a link is sent at sign-up; it works once, for a day; only the newest link works', async (t) => {
+  let clock = Date.parse('2026-12-01T10:00:00.000Z')
+  const mailer = fakeMailer()
+  const s = await startServer({ now: () => clock, mailer, appUrl: APP_URL })
+  t.after(s.close)
+  const a = await s.user('alice@example.com')
+  await s.app.locals.idle()
+  assert.equal((await a.get('/api/session')).json.canEmail, true)
+  const first = confirmToken(mailer, 'alice@example.com')
+  assert.ok(first, 'a confirmation email at sign-up')
+  assert.ok(mailer.sent[0].text.includes(`${APP_URL}/#verify=`))
+
+  // Asking again sends a new link; the first stops working.
+  assert.deepEqual((await a.post('/api/account/email/verify')).json, { sent: true, email: 'alice@example.com' })
+  const second = confirmToken(mailer, 'alice@example.com')
+  assert.notEqual(second, first)
+  const stranger = s.browser() // the link works without signing in
+  assert.equal((await stranger.post('/api/verify-email', { token: first })).status, 400)
+  assert.deepEqual((await stranger.post('/api/verify-email', { token: second })).json, { ok: true, email: 'alice@example.com' })
+  assert.equal((await stranger.post('/api/verify-email', { token: second })).status, 400, 'only once')
+  assert.equal((await a.get('/api/session')).json.user.emailVerified, true)
+  assert.deepEqual((await a.post('/api/account/email/verify')).json, { verified: true, email: 'alice@example.com' })
+
+  // A link expires after a day.
+  const b = await s.user('bob@example.com')
+  await s.app.locals.idle()
+  clock += 25 * 60 * 60 * 1000
+  assert.equal((await stranger.post('/api/verify-email', { token: confirmToken(mailer, 'bob@example.com') })).status, 400)
+  assert.equal((await b.get('/api/session')).json.user.emailVerified, false)
+  assert.equal((await stranger.post('/api/verify-email', { token: 'x'.repeat(43) })).status, 400)
+  assert.equal((await stranger.post('/api/verify-email', { token: 5 })).status, 400)
+
+  // Without email set up, nothing can be confirmed (and nothing is sent).
+  const plain = await startServer()
+  t.after(plain.close)
+  const c = await plain.user('carol@example.com')
+  assert.equal((await c.get('/api/session')).json.canEmail, false)
+  assert.equal((await c.post('/api/account/email/verify')).status, 503)
+})
+
+test('away emails: one email when someone has been away 15 minutes with new messages, then none until they are back; never the text', async (t) => {
+  const t0 = Date.parse('2026-12-01T10:00:00.000Z')
+  let clock = t0
+  const minutes = (m) => t0 + m * 60_000
+  const mailer = fakeMailer()
+  const s = await startServer({ now: () => clock, mailer, appUrl: APP_URL })
+  t.after(s.close)
+  const [a, b] = await chatPair(s) // both active at 10:00
+  await s.app.locals.idle()
+  const bobToken = confirmToken(mailer, 'bob@example.com')
+  const send = async (body) => {
+    await a.post(`/api/chats/${b.id}`, { body })
+    await s.app.locals.idle()
+  }
+
+  // Bob is away, but hasn't confirmed his address: nothing is sent to it.
+  clock = minutes(20)
+  await send('secret plans')
+  assert.equal(await s.app.locals.sendAwayEmails(), 0)
+  assert.deepEqual(awayEmails(mailer), [])
+
+  // Once confirmed (here without signing in, so he is still away), the next check emails him.
+  await s.browser().post('/api/verify-email', { token: bobToken })
+  assert.equal(await s.app.locals.sendAwayEmails(), 1)
+  let [mail] = awayEmails(mailer)
+  assert.equal(mail.to, 'bob@example.com')
+  assert.equal(mail.subject, 'Alice sent you a message on ReferBuddy')
+  assert.ok(mail.text.includes('Alice (@alice): 1 message') && mail.text.includes(APP_URL))
+  assert.equal(`${mail.text}${mail.html}`.includes('secret plans'), false, 'never the text')
+
+  // More messages while he is still away: no more emails.
+  await send('and another')
+  assert.equal(await s.app.locals.sendAwayEmails(), 0)
+  assert.equal(awayEmails(mailer).length, 1)
+
+  // He comes back; away again, a message after 5 minutes waits; at 15 minutes away the check sends it.
+  clock = minutes(30)
+  await b.get('/api/session')
+  clock = minutes(35)
+  await send('back yet?')
+  assert.equal(awayEmails(mailer).length, 1, 'only 5 minutes away')
+  clock = minutes(46)
+  assert.equal(await s.app.locals.sendAwayEmails(), 1)
+  ;[, mail] = awayEmails(mailer)
+  assert.ok(mail.text.includes('Alice (@alice): 1 message'), 'only what came while he was away')
+
+  // A message to someone already away 15 minutes is emailed at once, when it is sent.
+  clock = minutes(50)
+  await b.get('/api/session')
+  clock = minutes(70)
+  await send('right away')
+  assert.equal(awayEmails(mailer).length, 3)
+
+  // If sending fails, a later check tries again.
+  clock = minutes(75)
+  await b.get('/api/session')
+  clock = minutes(95)
+  mailer.failures = 1
+  await send('try, try again')
+  await s.app.locals.sendAwayEmails()
+  assert.deepEqual([awayEmails(mailer).length, mailer.tries - mailer.sent.length], [4, 1])
+
+  // Turned off: no more emails.
+  clock = minutes(100)
+  await b.post('/api/account/notifications', { email: false })
+  clock = minutes(130)
+  await send('hello?')
+  assert.equal(await s.app.locals.sendAwayEmails(), 0)
+  assert.equal(awayEmails(mailer).length, 4)
+})
+
+test('away emails: a scheduler can ask for them with the secret; without one the address does not exist', async (t) => {
+  const secret = 'a-long-enough-cron-secret'
+  const s = await startServer({ mailer: fakeMailer(), appUrl: APP_URL, cronSecret: secret })
+  t.after(s.close)
+  const b = s.browser()
+  assert.equal((await b.get('/api/cron/notifications')).status, 401)
+  assert.equal((await b.request('/api/cron/notifications', { headers: { Authorization: 'Bearer wrong' } })).status, 401)
+  assert.deepEqual((await b.request('/api/cron/notifications', { headers: { Authorization: `Bearer ${secret}` } })).json, { emailed: 0 })
+  const plain = await startServer()
+  t.after(plain.close)
+  assert.equal((await plain.browser().get('/api/cron/notifications')).status, 404)
+})
+
+test("suggestions: never you, people you follow or asked, people you dismissed, anyone across a block, or anyone who opted out", async (t) => {
+  const s = await startServer({ limits: { signup: { windowMs: 60_000, max: 100 } } })
+  t.after(s.close)
+  const people = {}
+  for (const name of ['dave', 'alice', 'bob', 'carol', 'erin', 'frank', 'gina']) people[name] = await s.user(`${name}@example.com`)
+  const suggested = async (who) => {
+    const res = await who.get('/api/suggestions')
+    assert.equal(res.status, 200)
+    return Object.fromEntries(res.json.people.map((p) => [p.username, p]))
+  }
+  const d = people.dave
+  await d.post('/api/account/profile', { company: 'Acme' })
+  await people.alice.post('/api/account/profile', { company: 'Acme', jobTitle: 'SDE' })
+
+  let found = await suggested(d)
+  assert.deepEqual(Object.keys(found).sort(), ['alice', 'bob', 'carol', 'erin', 'frank', 'gina'])
+  assert.equal(found.alice.reason, 'Also at Acme')
+  assert.equal(found.bob.reason, 'New to ReferBuddy')
+  assert.deepEqual(Object.keys(found.alice).sort(), ['avatarVersion', 'college', 'company', 'jobTitle', 'name', 'reason', 'userId', 'username'])
+
+  await d.post('/api/friends/request', { userId: people.alice.id }) // asked: never again, even after cancelling
+  await d.post('/api/friends/cancel', { userId: people.alice.id })
+  assert.deepEqual((await d.post('/api/suggestions/dismiss', { userId: people.bob.id })).json, { ok: true })
+  await people.carol.post('/api/friends/block', { userId: d.id })
+  await d.post('/api/friends/block', { userId: people.erin.id })
+  assert.deepEqual((await people.frank.post('/api/account/suggest-me', { show: false })).json, { suggestMe: false })
+  await people.gina.post('/api/friends/request', { userId: d.id }) // waiting in Dave's requests
+  assert.deepEqual(Object.keys(await suggested(d)), [])
+
+  // Once Dave accepts Gina, she follows him: suggested to him, to follow back.
+  await d.post('/api/friends/respond', { userId: people.gina.id, accept: true })
+  found = await suggested(d)
+  assert.deepEqual(Object.keys(found), ['gina'])
+  assert.equal(found.gina.reason, 'Follows you')
+  // A block works both ways; and Gina, who asked to follow Dave, never sees him suggested.
+  for (const who of ['carol', 'erin', 'gina']) assert.equal('dave' in (await suggested(people[who])), false, who)
+  assert.equal('frank' in (await suggested(people.bob)), false, 'Frank opted out')
+
+  assert.equal((await d.post('/api/suggestions/dismiss', { userId: 999999 })).status, 200, 'the same answer for anyone')
+  assert.equal((await d.post('/api/suggestions/dismiss', { userId: 'x' })).status, 400)
+  assert.equal((await people.bob.post('/api/account/suggest-me', { show: 'no' })).status, 400)
+})
+
+test('suggestions: picked at random, the more relevant more often', async () => {
+  const { pickSuggestions } = await import('./suggest.js')
+  const now = Date.parse('2026-12-01T00:00:00.000Z')
+  const candidate = (username, extra = {}) => ({
+    userId: username.length, username, name: '', avatarVersion: 0, company: '', jobTitle: '', college: '',
+    createdAt: '2025-01-01T00:00:00.000Z', lastSeenAt: null, followsYou: false, mutual: 0, sameCompany: false, sameCollege: false, ...extra,
+  })
+  const pool = [candidate('plain'), candidate('follower', { followsYou: true }), candidate('colleague', { sameCompany: true, company: 'Acme' })]
+  const half = () => 0.5
+  assert.deepEqual(pickSuggestions(pool, { count: 3, now, random: half }).map((p) => [p.username, p.reason]), [
+    ['follower', 'Follows you'],
+    ['colleague', 'Also at Acme'],
+    ['plain', 'Suggested for you'],
+  ])
+  assert.equal(pickSuggestions(pool, { count: 2, now }).length, 2)
+  // Over many picks of one, everyone comes up, the follower most often.
+  const counts = { plain: 0, follower: 0, colleague: 0 }
+  for (let i = 0; i < 2000; i++) counts[pickSuggestions(pool, { count: 1, now })[0].username]++
+  assert.ok(counts.plain > 0 && counts.follower > counts.colleague && counts.colleague > counts.plain, JSON.stringify(counts))
+})
+
+test('migration 11: an existing database keeps everything; everyone starts with notifications on and an unconfirmed address', async (t) => {
+  const db = fileDatabase(t)
+  await versionNineDatabase(db)
+  const raw = db.raw()
+  const rows = async (sql) => (await raw.execute(sql)).rows.map((r) => Object.values(r))
+  const tables = ['users', 'connections', 'messages', 'attachments', 'attachment_parts', 'message_hides', 'sessions']
+  const before = {}
+  for (const table of tables) before[table] = await rows(`SELECT * FROM ${table} ORDER BY rowid`)
+  await db.open().init()
+  assert.deepEqual(await rows("SELECT value FROM meta WHERE key = 'schemaVersion'"), [[String(MIGRATIONS.length)]])
+  // Rows that existed are all still there (new columns only add values at the end of each row).
+  for (const table of tables) {
+    const after = await rows(`SELECT * FROM ${table} ORDER BY rowid`)
+    assert.equal(after.length, before[table].length, table)
+    if (table !== 'messages' && table !== 'attachment_parts') {
+      after.forEach((row, i) => assert.deepEqual(row.slice(0, before[table][i].length).slice(0, 10), before[table][i].slice(0, 10), table))
+    }
+  }
+  assert.deepEqual(
+    await rows('SELECT id, notify_bell, notify_email, email_verified, notifications_seen_at, away_emailed_at, suggest_me FROM users ORDER BY id'),
+    [1, 2, 3].map((id) => [id, 1, 1, null, null, null, 1]),
+  )
+  assert.deepEqual(await rows('SELECT count(*) FROM suggestion_hides'), [[0]])
+  assert.deepEqual(await rows('SELECT count(*) FROM email_tokens'), [[0]])
 })

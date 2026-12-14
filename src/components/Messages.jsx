@@ -25,17 +25,16 @@ import './Messages.css'
 /*
  * Messages between two people while one of them follows the other. There are no live connections on
  * Vercel, so the page asks for news: the open conversation every few seconds (new, edited and deleted
- * messages since the last version it has), the list less often, the navigation badge least often,
- * and only while the tab is visible.
+ * messages since the last version it has), the list less often, and only while the tab is visible. The
+ * navigation badge's count comes with the notifications (Notifications.jsx), least often.
  */
 const CHAT_POLL_MS = 4000
 const LIST_POLL_MS = 15000
-const BADGE_POLL_MS = 30000
 
 const isVisible = () => document.visibilityState === 'visible'
 
 /** Calls fn every `ms` while the tab is visible, and as soon as it becomes visible again. */
-function usePolling(fn, ms) {
+export function usePolling(fn, ms) {
   const latest = useRef(fn)
   latest.current = fn
   useEffect(() => {
@@ -47,24 +46,6 @@ function usePolling(fn, ms) {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [ms])
-}
-
-/** The number of unread messages, for the navigation badge. set() takes a fresher count from the list. */
-export function useUnreadMessages(api) {
-  const [unread, setUnread] = useState(0)
-  const refresh = useCallback(async () => {
-    try {
-      const res = await api('/api/chats/unread')
-      setUnread(Math.max(0, Number(res?.unread) || 0))
-    } catch {
-      // keep the last count; the next poll tries again
-    }
-  }, [api])
-  useEffect(() => {
-    refresh()
-  }, [refresh])
-  usePolling(refresh, BADGE_POLL_MS)
-  return { unread, refresh, set: setUnread }
 }
 
 // ---------- dates and times ----------

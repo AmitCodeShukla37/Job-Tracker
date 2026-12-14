@@ -211,9 +211,9 @@ const FOLLOW_RESULT = {
  * Search, then Followers / Following / Requests / Sent / Blocked. Every action on a row is sent with
  * the person's userId: a username can change, and an old one can be taken by someone else.
  *  people: from usePeople; tab / onTab: the open tab; query / onQuery: the search text;
- *  onOpenPerson(person): open their profile.
+ *  onOpenPerson(person): open their profile. suggestions: "Suggested for you", shown under the search.
  */
-export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpenPerson, onMessage }) {
+export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpenPerson, onMessage, suggestions = null }) {
   const { lists, error: loadError, reload, counts } = people
   const [busy, setBusy] = useState('') // which row action is running
   const [result, setResult] = useState(null) // outcome of the last row action
@@ -381,6 +381,7 @@ export function PeoplePage({ people, api, me, tab, onTab, query, onQuery, onOpen
       </p>
 
       <PeopleSearch api={api} query={query} onQuery={onQuery} onOpenPerson={onOpenPerson} known={known} />
+      {suggestions}
 
       <Tabs tabs={tabs} current={tab} onChange={onTab} label="People">
         <LiveMessage message={result} ref={resultRef} />

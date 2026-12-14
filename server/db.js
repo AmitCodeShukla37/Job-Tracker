@@ -304,6 +304,39 @@ export const MIGRATIONS = [
     'CREATE INDEX message_hides_chat ON message_hides (user_id, other_id, version)',
     'DROP INDEX IF EXISTS message_hides_user', // replaced by message_hides_chat
   ],
+  // 11: notifications and suggestions. Only adds: new columns with defaults and new tables, so nothing
+  // stored before changes. Per person: whether they want the bell and the away-email, which address they
+  // confirmed (email_verified, compared with email: a changed address needs confirming again), when they last
+  // opened the bell, when they were last emailed (one email per time away), and whether they may be suggested
+  // to others. People someone doesn't want suggested again (they sent a request, or said "Not interested").
+  // Email confirmation links, stored only as hashes.
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:11', datetime('now'))",
+    'ALTER TABLE users ADD COLUMN notify_bell INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE users ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE users ADD COLUMN email_verified TEXT',
+    'ALTER TABLE users ADD COLUMN notifications_seen_at TEXT',
+    'ALTER TABLE users ADD COLUMN away_emailed_at TEXT',
+    'ALTER TABLE users ADD COLUMN suggest_me INTEGER NOT NULL DEFAULT 1',
+    `CREATE TABLE suggestion_hides (
+       user_id    INTEGER NOT NULL,
+       other_id   INTEGER NOT NULL,
+       reason     TEXT NOT NULL CHECK (reason IN ('requested', 'dismissed')),
+       created_at TEXT NOT NULL,
+       PRIMARY KEY (user_id, other_id)
+     ) STRICT`,
+    'CREATE INDEX suggestion_hides_other ON suggestion_hides (other_id)',
+    `CREATE TABLE email_tokens (
+       token_hash TEXT PRIMARY KEY,
+       user_id    INTEGER NOT NULL,
+       email      TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       expires_at TEXT NOT NULL
+     ) STRICT`,
+    'CREATE INDEX email_tokens_user ON email_tokens (user_id)',
+    // Who might get an away-email: only people who want one and confirmed their address.
+    'CREATE INDEX users_away ON users (last_seen_at) WHERE notify_email = 1 AND email_verified IS NOT NULL',
+  ],
 ]
 
 // Two people may message each other while one follows the other (accepted) and neither has blocked
@@ -312,6 +345,16 @@ const CAN_MESSAGE = `EXISTS (SELECT 1 FROM connections WHERE status = 'accepted'
   AND NOT EXISTS (SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?))`
 const canMessageArgs = (a, b) => [a, b, b, a, a, b, b, a]
 const PREVIEW_MAX = 140 // characters of the last message shown in the conversation list
+
+/**
+ * Message m is unread by `who` (a column or parameter: its recipient), and they can see it: not deleted,
+ * not cleared or hidden on their side, and neither has blocked the other (as GET /api/chats/unread counts).
+ */
+const UNREAD_BY = (who) => `m.recipient_id = ${who} AND m.read_at IS NULL AND m.deleted_at IS NULL
+  AND m.id > coalesce((SELECT up_to FROM chat_clears c WHERE c.user_id = ${who} AND c.other_id = m.sender_id), 0)
+  AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.user_id = ${who} AND h.message_id = m.id)
+  AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = ${who} AND b.blocked_id = m.sender_id)
+                                         OR (b.blocker_id = m.sender_id AND b.blocked_id = ${who}))`
 
 // Messages between two people (args: pairArgs(a, b)), and the ones `me` can see: not cleared from their
 // side of the chat and not hidden with "delete for me" (args: visibleArgs(me, other)).
@@ -511,12 +554,19 @@ function rowToUser(row) {
     lastSeenAt: row.last_seen_at == null ? null : String(row.last_seen_at),
     showPresence: Number(row.show_presence) === 1,
     ...detailsOf(row),
+    notifyBell: Number(row.notify_bell ?? 1) === 1,
+    notifyEmail: Number(row.notify_email ?? 1) === 1,
+    // Confirmed only for the address it was confirmed for.
+    emailVerified: row.email_verified != null && String(row.email_verified) === String(row.email),
+    notificationsSeenAt: row.notifications_seen_at == null ? null : String(row.notifications_seen_at),
+    suggestMe: Number(row.suggest_me ?? 1) === 1,
   }
 }
 
 const USER_COLUMN_NAMES = [
   'id', 'email', 'name', 'username', 'password_hash', 'role', 'must_change_password', 'created_at', 'last_login_at',
   'last_seen_at', 'show_presence', 'company', 'job_title', 'college', 'avatar_version',
+  'notify_bell', 'notify_email', 'email_verified', 'notifications_seen_at', 'suggest_me',
 ]
 const USER_COLUMNS = USER_COLUMN_NAMES.join(', ')
 
@@ -980,6 +1030,8 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             { sql: 'DELETE FROM attachments WHERE uploader_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM messages WHERE sender_id = ? OR recipient_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM avatars WHERE user_id = ?', args: [userId] },
+            { sql: 'DELETE FROM suggestion_hides WHERE user_id = ? OR other_id = ?', args: [userId, userId] },
+            { sql: 'DELETE FROM email_tokens WHERE user_id = ?', args: [userId] },
             { sql: 'DELETE FROM users WHERE id = ?', args: [userId] },
             BUMP_USERNAMES,
           ],
@@ -1104,6 +1156,13 @@ export function openDatabase({ url, authToken, remote = false, file }) {
               args: [viewerId, ownerId, now, ownerId, ownerId, viewerId, viewerId, ownerId],
             },
             { sql: 'SELECT status FROM connections WHERE viewer_id = ? AND owner_id = ?', args: [viewerId, ownerId] },
+            // Once you've asked to follow someone, they are never suggested to you again (even if you cancel).
+            {
+              sql: `INSERT INTO suggestion_hides (user_id, other_id, reason, created_at)
+                    SELECT ?, ?, 'requested', ? WHERE EXISTS (SELECT 1 FROM connections WHERE viewer_id = ? AND owner_id = ?)
+                    ON CONFLICT (user_id, other_id) DO NOTHING`,
+              args: [viewerId, ownerId, now, viewerId, ownerId],
+            },
           ],
           'write',
         )
@@ -1284,6 +1343,236 @@ export function openDatabase({ url, authToken, remote = false, file }) {
           following: r.mine === 'accepted' ? 'yes' : r.mine === 'pending' ? 'requested' : 'no',
           blocked: Number(r.blocked) === 1,
         }))
+      }),
+
+    // ----- suggestions ("Suggested for you") -----
+    /**
+     * People who could be suggested to meId, the most relevant first (they follow meId, people meId follows
+     * follow them, same company or college), then at random; at most `max`, with what makes each relevant.
+     * Never: meId, anyone without a username yet or who turned suggestions of themselves off, anyone meId
+     * follows or has ever asked to follow, anyone waiting in meId's requests, anyone meId marked "Not
+     * interested", and no one on either side of a block.
+     */
+    suggestionCandidates: (meId, max = 200) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `WITH me AS (SELECT lower(trim(company)) AS company, lower(trim(college)) AS college FROM users WHERE id = :me),
+                     mine AS (SELECT owner_id AS id FROM connections WHERE viewer_id = :me AND status = 'accepted')
+                SELECT u.id, u.username, u.name, ${DETAIL_COLUMNS}, u.created_at, u.last_seen_at,
+                       EXISTS (SELECT 1 FROM connections c WHERE c.viewer_id = u.id AND c.owner_id = :me AND c.status = 'accepted') AS follows_you,
+                       (SELECT count(*) FROM connections c
+                        WHERE c.owner_id = u.id AND c.status = 'accepted' AND c.viewer_id IN (SELECT id FROM mine)) AS mutual,
+                       (me.company <> '' AND lower(trim(u.company)) = me.company) AS same_company,
+                       (me.college <> '' AND lower(trim(u.college)) = me.college) AS same_college
+                FROM users u, me
+                WHERE u.id <> :me AND u.username IS NOT NULL AND u.suggest_me = 1
+                  AND NOT EXISTS (SELECT 1 FROM connections c WHERE (c.viewer_id = :me AND c.owner_id = u.id)
+                                                              OR (c.viewer_id = u.id AND c.owner_id = :me AND c.status = 'pending'))
+                  AND NOT EXISTS (SELECT 1 FROM suggestion_hides s WHERE s.user_id = :me AND s.other_id = u.id)
+                  AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = u.id)
+                                                          OR (b.blocker_id = u.id AND b.blocked_id = :me))
+                ORDER BY (follows_you * 4 + (mutual > 0) * 3 + same_company * 2 + same_college * 2) DESC, random()
+                LIMIT :max`,
+          args: { me: meId, max },
+        })
+        return rows.map((r) => ({
+          userId: Number(r.id),
+          username: String(r.username),
+          name: String(r.name ?? ''),
+          ...detailsOf(r),
+          createdAt: String(r.created_at),
+          lastSeenAt: r.last_seen_at == null ? null : String(r.last_seen_at),
+          followsYou: Number(r.follows_you) === 1,
+          mutual: Number(r.mutual),
+          sameCompany: Number(r.same_company) === 1,
+          sameCollege: Number(r.same_college) === 1,
+        }))
+      }),
+
+    /** "Not interested": otherId is never suggested to meId again. (Kept as it is if meId already asked to follow them.) */
+    dismissSuggestion: (meId, otherId, at) =>
+      run(() =>
+        client.execute({
+          sql: `INSERT INTO suggestion_hides (user_id, other_id, reason, created_at)
+                SELECT ?, ?, 'dismissed', ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)
+                ON CONFLICT (user_id, other_id) DO NOTHING`,
+          args: [meId, otherId, at, otherId],
+        }),
+      ),
+
+    /** Whether the user may be suggested to other people. */
+    setSuggestMe: (userId, on) => run(() => client.execute({ sql: 'UPDATE users SET suggest_me = ? WHERE id = ?', args: [on ? 1 : 0, userId] })),
+
+    // ----- notifications: the bell, and an email when someone is away -----
+    /** Turn the bell and/or the away-email on or off (undefined: unchanged). Returns both, as stored. */
+    setNotifySettings: (userId, { bell, email }) =>
+      run(async () => {
+        const flag = (value) => (value === undefined ? null : value ? 1 : 0)
+        const { rows } = await client.execute({
+          sql: `UPDATE users SET notify_bell = coalesce(?, notify_bell), notify_email = coalesce(?, notify_email) WHERE id = ?
+                RETURNING notify_bell, notify_email`,
+          args: [flag(bell), flag(email), userId],
+        })
+        return { notifyBell: Number(rows[0]?.notify_bell) === 1, notifyEmail: Number(rows[0]?.notify_email) === 1 }
+      }),
+
+    /** The bell was opened at `at`: what came before counts as seen. (Never moves back.) */
+    markNotificationsSeen: (userId, at) =>
+      run(() =>
+        client.execute({
+          sql: 'UPDATE users SET notifications_seen_at = ? WHERE id = ? AND (notifications_seen_at IS NULL OR notifications_seen_at < ?)',
+          args: [at, userId, at],
+        }),
+      ),
+
+    /**
+     * What the bell shows meId, in one read: unread messages by sender (how many, and when the newest came),
+     * follow requests waiting for meId's answer, and meId's requests that were accepted at or after
+     * acceptedSince; each newest first, at most `max`. Plus the totals of unread messages and waiting
+     * requests (for the navigation badges). Never any message text: the bell only says who wrote.
+     */
+    notifications: (meId, { acceptedSince, max = 30 }) =>
+      run(async () => {
+        const person = `u.id AS user_id, u.username, u.name, ${DETAIL_COLUMNS}`
+        const [messages, requests, accepted, totals] = await client.batch(
+          [
+            {
+              sql: `SELECT ${person}, count(*) AS n, max(m.created_at) AS at FROM messages m JOIN users u ON u.id = m.sender_id
+                    WHERE ${UNREAD_BY(':me')} AND u.username IS NOT NULL
+                    GROUP BY m.sender_id ORDER BY at DESC LIMIT :max`,
+              args: { me: meId, max },
+            },
+            {
+              sql: `SELECT ${person}, c.created_at AS at FROM connections c JOIN users u ON u.id = c.viewer_id
+                    WHERE c.owner_id = :me AND c.status = 'pending' AND u.username IS NOT NULL ORDER BY at DESC LIMIT :max`,
+              args: { me: meId, max },
+            },
+            {
+              sql: `SELECT ${person}, c.responded_at AS at FROM connections c JOIN users u ON u.id = c.owner_id
+                    WHERE c.viewer_id = :me AND c.status = 'accepted' AND c.responded_at >= :since AND u.username IS NOT NULL
+                    ORDER BY at DESC LIMIT :max`,
+              args: { me: meId, since: acceptedSince, max },
+            },
+            {
+              sql: `SELECT (SELECT count(*) FROM messages m WHERE ${UNREAD_BY(':me')}) AS unread,
+                           (SELECT count(*) FROM connections WHERE owner_id = :me AND status = 'pending') AS requests`,
+              args: { me: meId },
+            },
+          ],
+          'read',
+        )
+        const who = (r) => ({ userId: Number(r.user_id), username: String(r.username), name: String(r.name ?? ''), ...detailsOf(r) })
+        return {
+          messages: messages.rows.map((r) => ({ person: who(r), count: Number(r.n), at: String(r.at) })),
+          requests: requests.rows.map((r) => ({ person: who(r), at: String(r.at) })),
+          accepted: accepted.rows.map((r) => ({ person: who(r), at: String(r.at) })),
+          unreadMessages: Number(totals.rows[0].unread),
+          requestCount: Number(totals.rows[0].requests),
+        }
+      }),
+
+    /**
+     * Who to email now: people who want an away-email and confirmed their address, haven't been active since
+     * awayBefore, haven't been emailed since they were last active (one email per time away), and have an
+     * unread message that came after they were last active. Only userId, when given; at most `max`.
+     */
+    awayEmailCandidates: ({ awayBefore, userId = null, max = 25 }) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `SELECT u.id, u.email, u.name, u.username, u.last_seen_at, u.away_emailed_at FROM users u
+                WHERE u.notify_email = 1 AND u.email_verified IS NOT NULL AND u.email_verified = u.email
+                  AND (u.last_seen_at IS NULL OR u.last_seen_at <= :awayBefore)
+                  AND (u.away_emailed_at IS NULL OR u.away_emailed_at < coalesce(u.last_seen_at, ''))
+                  AND (:userId IS NULL OR u.id = :userId)
+                  AND EXISTS (SELECT 1 FROM messages m WHERE ${UNREAD_BY('u.id')} AND m.created_at > coalesce(u.last_seen_at, ''))
+                LIMIT :max`,
+          args: { awayBefore, userId, max },
+        })
+        return rows.map((r) => ({
+          id: Number(r.id),
+          email: String(r.email),
+          name: String(r.name ?? ''),
+          username: String(r.username ?? ''),
+          lastSeenAt: r.last_seen_at == null ? null : String(r.last_seen_at),
+          awayEmailedAt: r.away_emailed_at == null ? null : String(r.away_emailed_at),
+        }))
+      }),
+
+    /** Who wrote to userId after `after` (when they were last active) and is still unread: [{ name, username, count }], newest first. */
+    unreadSendersSince: (userId, after) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `SELECT u.name, u.username, count(*) AS n, max(m.created_at) AS at FROM messages m JOIN users u ON u.id = m.sender_id
+                WHERE ${UNREAD_BY(':me')} AND m.created_at > :after AND u.username IS NOT NULL
+                GROUP BY m.sender_id ORDER BY at DESC LIMIT 10`,
+          args: { me: userId, after: after ?? '' },
+        })
+        return rows.map((r) => ({ name: String(r.name ?? ''), username: String(r.username), count: Number(r.n) }))
+      }),
+
+    /**
+     * Note that userId's away-email is being sent at `at`, unless they were active or emailed since lastSeenAt
+     * and previous were read (so two servers never both send it). True if this caller may send it.
+     */
+    claimAwayEmail: (userId, at, lastSeenAt, previous) =>
+      run(async () => {
+        const { rowsAffected } = await client.execute({
+          sql: 'UPDATE users SET away_emailed_at = ? WHERE id = ? AND last_seen_at IS ? AND away_emailed_at IS ?',
+          args: [at, userId, lastSeenAt, previous],
+        })
+        return rowsAffected === 1
+      }),
+
+    /** Sending failed: undo claimAwayEmail, so a later run tries again. */
+    releaseAwayEmail: (userId, at, previous) =>
+      run(() => client.execute({ sql: 'UPDATE users SET away_emailed_at = ? WHERE id = ? AND away_emailed_at = ?', args: [previous, userId, at] })),
+
+    /** Take the lease `key` at `at`, unless someone took it after staleBefore. True if taken (one server at a time does the job). */
+    claimLease: (key, at, staleBefore) =>
+      run(async () => {
+        const { rowsAffected } = await client.execute({
+          sql: 'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE meta.value <= ?',
+          args: [`lease:${key}`, at, staleBefore],
+        })
+        return rowsAffected === 1
+      }),
+
+    // ----- confirming an email address -----
+    /** A new confirmation link (stored as its token's hash) for userId's address; their older links stop working, and expired ones are cleared. */
+    createEmailToken: (tokenHash, userId, email, at, expiresAt) =>
+      run(() =>
+        client.batch(
+          [
+            { sql: 'DELETE FROM email_tokens WHERE user_id = ? OR expires_at <= ?', args: [userId, at] },
+            {
+              sql: 'INSERT INTO email_tokens (token_hash, user_id, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+              args: [tokenHash, userId, email, at, expiresAt],
+            },
+          ],
+          'write',
+        ),
+      ),
+
+    /**
+     * Use a confirmation link: its address is confirmed if the link hasn't expired and the account still has
+     * that address. Either way every link of that account stops working. The address confirmed, or null.
+     */
+    useEmailToken: (tokenHash, now) =>
+      run(async () => {
+        const [updated] = await client.batch(
+          [
+            {
+              sql: `UPDATE users SET email_verified = email
+                    WHERE id = (SELECT user_id FROM email_tokens WHERE token_hash = ? AND expires_at > ?)
+                      AND email = (SELECT email FROM email_tokens WHERE token_hash = ?)
+                    RETURNING email`,
+              args: [tokenHash, now, tokenHash],
+            },
+            { sql: 'DELETE FROM email_tokens WHERE user_id = (SELECT user_id FROM email_tokens WHERE token_hash = ?)', args: [tokenHash] },
+          ],
+          'write',
+        )
+        return updated.rows[0] ? String(updated.rows[0].email) : null
       }),
 
     // ----- messages -----

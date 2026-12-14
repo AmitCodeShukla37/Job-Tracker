@@ -132,6 +132,51 @@ export function readSetupToken() {
   return token
 }
 
+/**
+ * SMTP settings for email (confirming addresses, and telling people who are away about new messages), or
+ * null when email isn't set up. Either SMTP_URL (e.g. smtps://user:password@smtp.example.com:465), or
+ * SMTP_HOST with SMTP_PORT (default 587; 465 means TLS from the start), SMTP_USER and SMTP_PASS. MAIL_FROM is
+ * who emails come from (default: "ReferBuddy <SMTP_USER>").
+ */
+export function mailConfigFromEnv(env = process.env) {
+  const url = realValue(env.SMTP_URL)
+  const host = realValue(env.SMTP_HOST)
+  if (!url && !host) return null
+  const user = realValue(env.SMTP_USER)
+  const from = realValue(env.MAIL_FROM) || (user.includes('@') ? `ReferBuddy <${user}>` : '')
+  if (!from) {
+    console.warn('Email is off: set MAIL_FROM (who emails come from), e.g. MAIL_FROM="ReferBuddy <you@example.com>".')
+    return null
+  }
+  if (url) return { transport: url, from }
+  const port = Number(realValue(env.SMTP_PORT)) || 587
+  const secure = port === 465 || /^true$/i.test(realValue(env.SMTP_SECURE))
+  return { transport: { host, port, secure, ...(user && { auth: { user, pass: realValue(env.SMTP_PASS) } }) }, from }
+}
+
+/**
+ * The site's address, for links in emails: APP_URL, else the production address Vercel provides, else
+ * `fallback` (on your computer, http://localhost:<port>). Without a trailing slash.
+ */
+export function appUrlFromEnv(env = process.env, fallback = null) {
+  const given = realValue(env.APP_URL)
+  if (given) return given.replace(/\/+$/, '')
+  const vercel = realValue(env.VERCEL_PROJECT_PRODUCTION_URL)
+  if (vercel) return `https://${vercel.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`
+  return fallback
+}
+
+/** CRON_SECRET: lets a scheduler (Vercel Cron, cron-job.org) ask for the away-emails to be sent. Too-short ones are ignored. */
+export function readCronSecret(env = process.env) {
+  const secret = realValue(env.CRON_SECRET)
+  if (!secret) return null
+  if (secret.length < 16) {
+    console.warn('CRON_SECRET is ignored: use at least 16 random characters (e.g. from "npm run pepper").')
+    return null
+  }
+  return secret
+}
+
 /** Generate a new random pepper and append it to the .env file. */
 export function createPepper(file = envFile()) {
   const value = newPepper()

@@ -3,9 +3,22 @@
 // (On Vercel, api/index.js is used instead.)
 import http from 'node:http'
 import path from 'node:path'
-import { ROOT, dataDir, databaseConfig, envFile, loadEnv, parseTrustProxy, readPepper, readSetupToken } from './config.js'
+import {
+  ROOT,
+  appUrlFromEnv,
+  dataDir,
+  databaseConfig,
+  envFile,
+  loadEnv,
+  mailConfigFromEnv,
+  parseTrustProxy,
+  readCronSecret,
+  readPepper,
+  readSetupToken,
+} from './config.js'
 import { openDatabase } from './db.js'
 import { LOOPBACK_HOSTS, createApp, privateFileGuard, serveBuiltApp } from './app.js'
+import { createLogMailer, createMailer } from './mail.js'
 
 loadEnv()
 const dev = process.argv.includes('--dev')
@@ -31,6 +44,10 @@ if (hasAdmin && !readPepper()) {
 }
 
 const extraHosts = (process.env.ALLOWED_HOSTS || '').split(',').map((h) => h.trim()).filter(Boolean)
+// Email: through SMTP when it is set up in .env. Without it, "npm run dev" prints emails in this terminal
+// (so confirming an address and the away-email can be tried out), and "npm start" sends none.
+const mailConfig = mailConfigFromEnv()
+const mailer = mailConfig ? createMailer(mailConfig) : dev ? createLogMailer() : null
 const app = createApp({
   repo,
   getPepper: readPepper,
@@ -39,7 +56,14 @@ const app = createApp({
   allowedHosts: [...LOOPBACK_HOSTS, ...extraHosts],
   setupToken: readSetupToken(),
   csp: !dev, // Vite's dev client needs inline scripts
+  mailer,
+  appUrl: appUrlFromEnv(process.env, `http://localhost:${port}`),
+  cronSecret: readCronSecret(),
 })
+// Away-emails are due 15 minutes after someone leaves, whether or not anyone is using the site: check every minute.
+if (mailer) {
+  setInterval(() => app.locals.checkAwayEmails().catch((err) => console.error('Checking for away-emails failed:', err)), 60_000).unref()
+}
 const servers = hosts.map(() => http.createServer(app))
 const [primary] = servers
 // Vite's hot-reload websocket lives on the first server; hand upgrades from the others to it.
@@ -103,6 +127,7 @@ const shown = (h) => (h === '0.0.0.0' || h === '::' ? 'localhost' : h.includes('
 const url = !process.env.HOST && bound.length === hosts.length ? `http://localhost:${port}` : `http://${shown(bound[0])}:${port}`
 console.log(`\n  ReferBuddy ${dev ? '(dev) ' : ''}running at ${url}`)
 console.log(`  Database: ${database.label}`)
+console.log(`  Email: ${mailConfig ? `sent from ${mailConfig.from}` : mailer ? 'printed in this terminal (no SMTP settings in .env)' : 'off (no SMTP settings in .env)'}`)
 if (!hasAdmin) console.log('  No admin yet: run "npm run set-password" to create your admin login.')
 console.log('')
 

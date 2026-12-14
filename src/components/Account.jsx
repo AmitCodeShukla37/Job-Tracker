@@ -653,6 +653,151 @@ function PresenceSection({ show, onChange }) {
   )
 }
 
+/** One on/off setting: a switch, its label and a hint; the switch is saved as soon as it is flipped. */
+function SettingSwitch({ label, hint, checked, disabled = false, onChange }) {
+  const ids = { toggle: useId(), hint: useId() }
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function toggle(event) {
+    const next = event.target.checked
+    setBusy(true)
+    setError('')
+    try {
+      await onChange(next)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div className="switch-row">
+        <input
+          id={ids.toggle}
+          type="checkbox"
+          role="switch"
+          className="switch"
+          checked={checked}
+          onChange={toggle}
+          disabled={busy || disabled}
+          aria-describedby={ids.hint}
+        />
+        <div>
+          <label className="switch-label" htmlFor={ids.toggle}>
+            {label}
+          </label>
+          <p id={ids.hint} className="field-hint">
+            {hint}
+          </p>
+        </div>
+      </div>
+      {error && (
+        <p className="alert alert-error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  )
+}
+
+/**
+ * The bell, and an email when you're away. Nothing is emailed to an address until its owner confirms it,
+ * so while yours isn't confirmed this offers to send the link.
+ */
+function NotificationsSection({ user, canEmail, onChange, onConfirmEmail }) {
+  const ids = { title: useId() }
+  const [sending, setSending] = useState(false)
+  const [confirm, setConfirm] = useState(null) // { kind, text } after asking for the link
+
+  async function sendLink() {
+    setSending(true)
+    setConfirm(null)
+    try {
+      const res = await onConfirmEmail()
+      setConfirm(
+        res.verified
+          ? { kind: 'success', text: `${res.email || user.email} is already confirmed.` }
+          : { kind: 'success', text: `We sent a link to ${res.email || user.email}. Open it within 24 hours to confirm your address.` },
+      )
+    } catch (err) {
+      setConfirm({ kind: 'error', text: err.message })
+    } finally {
+      setSending(false)
+    }
+  }
+
+  let emailHint
+  if (!canEmail) emailHint = "This server isn't set up to send email yet."
+  else if (!user.notifyEmail) emailHint = "Off. You only hear about new messages while ReferBuddy is open."
+  else {
+    emailHint =
+      "If someone messages you after you've been away from ReferBuddy for 15 minutes, you get one email saying who wrote " +
+      "(never what). No more emails until you've been back."
+  }
+
+  return (
+    <section className="account-section" aria-labelledby={ids.title}>
+      <h2 id={ids.title}>Notifications</h2>
+      <SettingSwitch
+        label="Show notifications"
+        hint={
+          user.notifyBell
+            ? 'The bell at the top shows new messages, follow requests and accepted requests while ReferBuddy is open.'
+            : 'Off. The bell is hidden; the Messages and People tabs still show their counts.'
+        }
+        checked={user.notifyBell}
+        onChange={(bell) => onChange({ bell })}
+      />
+      <SettingSwitch
+        label="Email me when I'm away"
+        hint={emailHint}
+        checked={canEmail && user.notifyEmail}
+        disabled={!canEmail}
+        onChange={(email) => onChange({ email })}
+      />
+      {canEmail && user.notifyEmail && !user.emailVerified && (
+        <div className="alert banner banner-wrap">
+          <span>
+            Confirm <strong>{user.email}</strong> first: nothing is emailed to an address until its owner confirms it.
+          </span>
+          <button type="button" className="btn btn-sm btn-primary" onClick={sendLink} disabled={sending}>
+            {sending ? 'Sending…' : 'Send confirmation link'}
+          </button>
+        </div>
+      )}
+      {canEmail && user.emailVerified && (
+        <p className="field-hint confirmed-email">
+          <Icon name="check" /> {user.email} is confirmed.
+        </p>
+      )}
+      <LiveMessage message={confirm} />
+    </section>
+  )
+}
+
+/** Whether you can show up under "Suggested for you" for other people. */
+function SuggestionsSection({ show, onChange }) {
+  const ids = { title: useId() }
+  return (
+    <section className="account-section" aria-labelledby={ids.title}>
+      <h2 id={ids.title}>Suggestions</h2>
+      <SettingSwitch
+        label="Suggest me to others"
+        hint={
+          show
+            ? 'You can appear under "Suggested for you", for example to people at your company or college. They see what search shows: your name, username, details and photo.'
+            : "Off. You're not suggested to anyone, but people can still find you by searching."
+        }
+        checked={show}
+        onChange={onChange}
+      />
+    </section>
+  )
+}
+
 /** Light, Dark or Automatic (as the device is set). Kept in this browser, not with the account. */
 function AppearanceSection() {
   const theme = useTheme()
@@ -676,9 +821,22 @@ function AppearanceSection() {
 
 /**
  * Your account settings: name, photo, company / role / college, username (a few changes a year), email,
- * online status, appearance (this browser's theme) and password.
+ * online status, notifications, suggestions, appearance (this browser's theme) and password.
  */
-export function AccountPage({ user, api, onChangeName, onChangePhoto, onChangeDetails, onChangeUsername, onChangePassword, onChangePresence }) {
+export function AccountPage({
+  user,
+  api,
+  canEmail = false,
+  onChangeName,
+  onChangePhoto,
+  onChangeDetails,
+  onChangeUsername,
+  onChangePassword,
+  onChangePresence,
+  onChangeNotifications,
+  onChangeSuggestMe,
+  onConfirmEmail,
+}) {
   const ids = { heading: useId(), email: useId() }
   return (
     <section className="card account-page" aria-labelledby={ids.heading}>
@@ -696,6 +854,11 @@ export function AccountPage({ user, api, onChangeName, onChangePhoto, onChangeDe
       </section>
       {/* Shown once the server reports the setting (servers without online status leave it out). */}
       {onChangePresence && typeof user.showPresence === 'boolean' && <PresenceSection show={user.showPresence} onChange={onChangePresence} />}
+      {/* Shown once the server reports these settings. */}
+      {onChangeNotifications && typeof user.notifyBell === 'boolean' && (
+        <NotificationsSection user={user} canEmail={canEmail} onChange={onChangeNotifications} onConfirmEmail={onConfirmEmail} />
+      )}
+      {onChangeSuggestMe && typeof user.suggestMe === 'boolean' && <SuggestionsSection show={user.suggestMe} onChange={onChangeSuggestMe} />}
       <AppearanceSection />
       <PasswordSection onSubmit={onChangePassword} />
     </section>
