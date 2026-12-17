@@ -18,6 +18,13 @@ const derivedKey = (pepper, purpose) => Buffer.from(hkdfSync('sha256', pepper, '
 export const messageKey = (pepper) => derivedKey(pepper, 'message encryption v1')
 /** A separate key that signs the upgrade record (db.js), which says which rows may still be unencrypted. */
 export const recordKey = (pepper) => derivedKey(pepper, 'upgrade record v1')
+/** The key API keys are fingerprinted with: the database keeps only apiKeyHash(key, apiKey), never the API key. */
+export const apiKeyHashKey = (pepper) => derivedKey(pepper, 'api key v1')
+/**
+ * An API key's fingerprint (HMAC-SHA256, hex). Keyed from the pepper, so a leaked database can't be used to call
+ * the API, and someone who can edit the database but hasn't got the pepper can't add a key that works.
+ */
+export const apiKeyHash = (key, apiKey) => createHmac('sha256', key).update(apiKey).digest('hex')
 
 /** iv | ciphertext | tag. `aad` isn't stored, but decryption fails unless the same text is given again. */
 export function seal(key, plain, aad) {

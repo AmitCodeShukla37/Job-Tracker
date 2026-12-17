@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { sniffFileType } from '../lib/chat.js'
 import { AVATAR_TYPES, USERNAME_CHANGES_PER_YEAR, detailProblem, nameProblem, normalizeDetail, normalizeName } from '../lib/username.js'
 import { setTheme, useDeviceTheme, useTheme } from '../theme.js'
+import { ApiKeysSection } from './ApiKeys.jsx'
 import { Icon } from './Icon.jsx'
 import { LiveMessage } from './LiveMessage.jsx'
 import { ChangePasswordForm } from './Password.jsx'
@@ -859,6 +860,7 @@ export function AccountPage({
         <NotificationsSection user={user} canEmail={canEmail} onChange={onChangeNotifications} onConfirmEmail={onConfirmEmail} />
       )}
       {onChangeSuggestMe && typeof user.suggestMe === 'boolean' && <SuggestionsSection show={user.suggestMe} onChange={onChangeSuggestMe} />}
+      {api && <ApiKeysSection api={api} />}
       <AppearanceSection />
       <PasswordSection onSubmit={onChangePassword} />
     </section>

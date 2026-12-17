@@ -2922,3 +2922,261 @@ test('migration 11: an existing database keeps everything; everyone starts with 
   assert.deepEqual(await rows('SELECT count(*) FROM suggestion_hides'), [[0]])
   assert.deepEqual(await rows('SELECT count(*) FROM email_tokens'), [[0]])
 })
+
+// ---------------------------------------------------------------- API keys and /api/v1
+
+const DAY_MS = 24 * 60 * 60 * 1000
+/** Calls the API the way a script does: with an API key, and no cookie. */
+function apiClient(s, key) {
+  const b = s.browser()
+  const auth = { Authorization: `Bearer ${key}` }
+  return {
+    get: (url) => b.request(url, { headers: auth }),
+    post: (url, body) => b.request(url, { method: 'POST', body, headers: auth }),
+    patch: (url, body) => b.request(url, { method: 'PATCH', body, headers: auth }),
+    del: (url) => b.request(url, { method: 'DELETE', headers: auth }),
+    raw: (url, { headers = {}, ...options }) => b.request(url, { ...options, headers: { ...auth, ...headers } }),
+  }
+}
+const createKey = (b, body = {}) => b.post('/api/account/api-keys', { name: 'Laptop script', access: 'write', days: 90, ...body })
+
+test('API keys: shown once, kept only as a keyed fingerprint, read-only or read and write, expiring, deletable, limited', async (t) => {
+  let clock = Date.parse('2026-12-17T10:00:00.000Z')
+  const db = fileDatabase(t)
+  const s = await startServer({ repo: db.open(), now: () => clock })
+  t.after(s.close)
+  const alice = await s.user('alice@example.com')
+
+  // The key is in this reply and nowhere else.
+  const made = await createKey(alice)
+  assert.equal(made.status, 201)
+  const key = made.json.key
+  assert.match(key, /^rb_[A-Za-z0-9_-]{43}$/)
+  const info = made.json.apiKey
+  assert.deepEqual(info, {
+    id: info.id, name: 'Laptop script', hint: key.slice(-4), access: 'write',
+    createdAt: '2026-12-17T10:00:00.000Z', expiresAt: '2027-03-17T10:00:00.000Z', lastUsedAt: null,
+  })
+  const listed = await alice.get('/api/account/api-keys')
+  assert.deepEqual(listed.json, { keys: [info], max: 10 })
+  // The database keeps a fingerprint keyed from the pepper: neither the key nor a plain hash of it.
+  const stored = String((await db.raw().execute('SELECT key_hash FROM api_keys')).rows[0].key_hash)
+  assert.notEqual(stored, key)
+  assert.notEqual(stored, createHash('sha256').update(key).digest('hex'))
+
+  // A script: the key, no cookie.
+  const script = apiClient(s, key)
+  assert.deepEqual((await script.get('/api/v1/jobs')).json, { jobs: [] })
+  assert.equal((await alice.get('/api/account/api-keys')).json.keys[0].lastUsedAt, '2026-12-17T10:00:00.000Z')
+  const wrong = key.slice(0, -1) + (key.endsWith('A') ? 'B' : 'A')
+  for (const bad of [apiClient(s, wrong), apiClient(s, 'not-a-key'), s.browser()]) {
+    const res = await bad.get('/api/v1/jobs')
+    assert.equal(res.status, 401)
+    assert.match(res.json.error, /API key/)
+  }
+  // A session cookie doesn't open the API, and a key doesn't open the rest of the site.
+  assert.equal((await alice.get('/api/v1/jobs')).status, 401)
+  assert.equal((await script.get('/api/data')).status, 401)
+  assert.equal((await script.get('/api/notifications')).status, 401)
+  assert.equal((await script.raw('/api/account/api-keys', { method: 'POST', body: { name: 'x', access: 'write', days: 30 } })).status, 401)
+
+  // A read-only key can look but not change anything.
+  const readOnly = apiClient(s, (await createKey(alice, { name: 'Dashboard', access: 'read', days: null })).json.key)
+  assert.equal((await readOnly.get('/api/v1/statuses')).status, 200)
+  const refused = await readOnly.post('/api/v1/jobs', { company: 'Acme', role: 'SDE' })
+  assert.equal(refused.status, 403)
+  assert.match(refused.json.error, /read-only/)
+  assert.equal((await alice.get('/api/data')).json.jobs.length, 0)
+
+  // A 30-day key stops after 30 days; one that never expires keeps working.
+  const monthly = apiClient(s, (await createKey(alice, { name: 'Monthly', days: 30 })).json.key)
+  assert.equal((await monthly.get('/api/v1/jobs')).status, 200)
+  clock += 31 * DAY_MS
+  assert.equal((await monthly.get('/api/v1/jobs')).status, 401)
+  assert.equal((await readOnly.get('/api/v1/jobs')).status, 200)
+  assert.equal((await alice.login('alice@example.com')).status, 200) // the session itself lasts 14 days
+
+  // Deleting a key stops it at once; nobody else can delete yours.
+  const bob = await s.user('bob@example.com')
+  assert.equal((await bob.del(`/api/account/api-keys/${info.id}`)).status, 404)
+  assert.equal((await script.get('/api/v1/jobs')).status, 200)
+  assert.equal((await alice.del(`/api/account/api-keys/${info.id}`)).status, 200)
+  assert.equal((await script.get('/api/v1/jobs')).status, 401)
+
+  // At most 10 each (expired ones count until deleted).
+  for (let i = 0; i < 8; i++) assert.equal((await createKey(alice, { name: `Key ${i}` })).status, 201)
+  const tooMany = await createKey(alice, { name: 'One more' })
+  assert.equal(tooMany.status, 409)
+  assert.match(tooMany.json.error, /Delete one/)
+
+  // Names and choices are checked.
+  for (const body of [{ name: '  ' }, { name: 'x'.repeat(61) }, { access: 'admin' }, { days: 7 }, { days: '30' }]) {
+    assert.equal((await createKey(bob, body)).status, 400, JSON.stringify(body))
+  }
+
+  // After an admin resets your password, keys wait until you choose a new one; deleting an account deletes its keys.
+  const bobApi = apiClient(s, (await createKey(bob)).json.key)
+  assert.equal((await bobApi.get('/api/v1/jobs')).status, 200)
+  await s.repo.setPassword(bob.id, await hashPassword('a temporary password 123', pepper), { mustChangePassword: true })
+  const waiting = await bobApi.get('/api/v1/jobs')
+  assert.equal(waiting.status, 403)
+  assert.match(waiting.json.error, /new password/)
+  await s.repo.deleteUser(bob.id)
+  assert.equal((await bobApi.get('/api/v1/jobs')).status, 401)
+  assert.equal(Number((await db.raw().execute({ sql: 'SELECT count(*) AS n FROM api_keys WHERE user_id = ?', args: [bob.id] })).rows[0].n), 0)
+})
+
+test('API: each key is rate-limited, with Retry-After', async (t) => {
+  const s = await startServer({ limits: { api: { windowMs: 60_000, max: 3 } } })
+  t.after(s.close)
+  const alice = await s.user('alice@example.com')
+  const api = apiClient(s, (await createKey(alice)).json.key)
+  for (let i = 0; i < 3; i++) assert.equal((await api.get('/api/v1/jobs')).status, 200)
+  const limited = await api.get('/api/v1/jobs')
+  assert.equal(limited.status, 429)
+  assert.ok(Number(limited.headers.get('retry-after')) > 0)
+  // Another key of yours has its own allowance.
+  assert.equal((await apiClient(s, (await createKey(alice, { name: 'Other' })).json.key).get('/api/v1/jobs')).status, 200)
+})
+
+test('API: add one job or a batch, skip or update duplicates, change fields, check and list; never delete', async (t) => {
+  let clock = Date.parse('2026-12-17T10:00:00.000Z')
+  const s = await startServer({ now: () => clock, limits: { api: { windowMs: 60_000, max: 1000 } } })
+  t.after(s.close)
+  const alice = await s.user('alice@example.com')
+  const api = apiClient(s, (await createKey(alice)).json.key)
+  const state = async () => (await alice.get('/api/data')).json
+  const count = async () => (await state()).jobs.length
+
+  assert.deepEqual((await api.get('/api/v1/statuses')).json.statuses.map((x) => x.label).slice(0, 3), ['Directly applied', 'Asked for referral', 'Got referral'])
+
+  // One job; a status by its label in any letter case. Applied today unless it says otherwise.
+  const revision = (await state()).revision
+  const added = await api.post('/api/v1/jobs', { company: 'Acme', role: 'SDE', jobLink: 'acme.example/jobs/1', status: 'GOT REFERRAL' })
+  assert.equal(added.status, 201)
+  assert.equal(added.json.result, 'created')
+  const first = added.json.job
+  assert.deepEqual(
+    [first.jobLink, first.status, first.statusLabel, first.appliedOn, first.history.length],
+    ['https://acme.example/jobs/1', 'got-referral', 'Got referral', '2026-12-17', 1],
+  )
+  // An ordinary job: the app has it, and open tabs see the change.
+  assert.deepEqual((await state()).jobs.map((j) => j.id), [first.id])
+  assert.equal((await state()).revision, revision + 1)
+
+  // The same link again (tracking parameters don't matter): skipped, with the job you have.
+  const again = await api.post('/api/v1/jobs', { company: 'Acme Inc', role: 'Software Engineer', jobLink: 'https://acme.example/jobs/1?utm_source=feed' })
+  assert.equal(again.status, 200)
+  assert.deepEqual([again.json.result, again.json.job.id, again.json.matchedBy], ['duplicate', first.id, ['Same job link']])
+  assert.equal(await count(), 1)
+
+  // Updated instead, when asked: only the fields sent change; a new status goes into the history.
+  clock += 60_000
+  const updated = await api.post('/api/v1/jobs', { jobLink: 'https://acme.example/jobs/1', status: 'Rejected', onDuplicate: 'update' })
+  assert.equal(updated.status, 200)
+  assert.deepEqual([updated.json.result, updated.json.job.id, updated.json.job.company], ['updated', first.id, 'Acme'])
+  assert.deepEqual(updated.json.job.history.map((h) => h.label), ['Got referral', 'Rejected'])
+  assert.equal(await count(), 1)
+
+  // Same company and role: the same job when one of them has no link or job ID; two postings when both differ.
+  const noLink = await api.post('/api/v1/jobs', { company: 'acme', role: 'sde' })
+  assert.deepEqual([noLink.json.result, noLink.json.matchedBy], ['duplicate', ['Same company & role']])
+  const secondPosting = await api.post('/api/v1/jobs', { company: 'Acme', role: 'SDE', jobLink: 'https://acme.example/jobs/2' })
+  assert.equal(secondPosting.json.result, 'created')
+  assert.equal((await api.post('/api/v1/jobs', { company: 'Acme', role: 'SDE', onDuplicate: 'add' })).json.result, 'created')
+  assert.equal(await count(), 3)
+
+  // A batch is all or nothing, and can't add the same job twice.
+  const bad = await api.post('/api/v1/jobs', { jobs: [{ company: 'Globex', role: 'PM' }, { company: 'Initech', status: 'Interviewing' }] })
+  assert.equal(bad.status, 400)
+  assert.match(bad.json.error, /^Job 2: There's no status "Interviewing"\. Your statuses: Directly applied, Asked for referral/)
+  assert.equal(await count(), 3)
+  const batch = await api.post('/api/v1/jobs', {
+    jobs: [
+      { company: 'Globex', role: 'PM', jobId: 'GX-1001', appliedOn: '2026-12-01' },
+      { company: 'Initech', role: 'QA', jobLink: 'https://initech.example/careers/42' },
+      { company: 'Globex', role: 'Product Manager', jobId: 'gx1001' },
+    ],
+  })
+  assert.equal(batch.status, 201)
+  assert.deepEqual(batch.json.results.map((r) => r.result), ['created', 'created', 'duplicate'])
+  assert.equal(batch.json.results[2].job.id, batch.json.results[0].job.id)
+  assert.equal(batch.json.results[0].job.appliedOn, '2026-12-01')
+  assert.equal(await count(), 5)
+
+  // What a script sends is checked, and nothing is stored when it's wrong.
+  const problems = [
+    [{ company: 'A', link: 'https://a.example' }, /Unknown field "link"/],
+    [{ company: 'A', appliedOn: '17/12/2026' }, /appliedOn/],
+    [{ company: 'A', appliedOn: '2026-02-30' }, /appliedOn/],
+    [{ company: { name: 'A' } }, /"company" must be text/],
+    [{ notes: 'only notes' }, /needs a company, role, jobId or jobLink/],
+    [{ company: 'A'.repeat(301) }, /too long/],
+    [{ company: 'A', onDuplicate: 'merge' }, /onDuplicate/],
+    [{ jobs: 'nope' }, /either one job/],
+    [{ jobs: [] }, /no jobs/],
+    [[{ company: 'A' }], /JSON object/],
+  ]
+  for (const [body, error] of problems) {
+    const res = await api.post('/api/v1/jobs', body)
+    assert.equal(res.status, 400, JSON.stringify(body))
+    assert.match(res.json.error, error)
+  }
+  assert.equal((await api.post('/api/v1/jobs', { jobs: Array.from({ length: 51 }, (_, i) => ({ company: `C${i}` })) })).status, 413)
+  const form = await api.raw('/api/v1/jobs', { method: 'POST', raw: 'company=Acme', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
+  assert.equal(form.status, 415)
+  assert.equal(await count(), 5)
+
+  // Changing a job: only what's sent; a new status joins the history.
+  clock += 60_000
+  const id = secondPosting.json.job.id
+  const patched = await api.patch(`/api/v1/jobs/${id}`, { status: 'applied with referral', referrer: 'Priya' })
+  assert.equal(patched.status, 200)
+  assert.deepEqual([patched.json.job.referrer, patched.json.job.company, patched.json.job.updatedAt], ['Priya', 'Acme', new Date(clock).toISOString()])
+  assert.deepEqual(patched.json.job.history.map((h) => h.label), ['Directly applied', 'Applied with referral'])
+  assert.equal((await api.patch('/api/v1/jobs/no-such-job', { notes: 'x' })).status, 404)
+  for (const body of [{}, { status: '' }, { company: '', role: '', jobLink: '' }, { id: 'other' }]) {
+    assert.equal((await api.patch(`/api/v1/jobs/${id}`, body)).status, 400, JSON.stringify(body))
+  }
+
+  // Reading: one job, the jobs in one status, and "already applied?".
+  assert.equal((await api.get(`/api/v1/jobs/${first.id}`)).json.job.statusLabel, 'Rejected')
+  assert.deepEqual((await api.get('/api/v1/jobs?status=rejected')).json.jobs.map((j) => j.id), [first.id])
+  assert.equal((await api.get('/api/v1/jobs?status=Nope')).status, 400)
+  const check = await api.get(`/api/v1/jobs/check?link=${encodeURIComponent('https://acme.example/jobs/1?ref=feed')}`)
+  assert.equal(check.json.tracked, true)
+  assert.deepEqual(check.json.matches.map((m) => [m.job.id, m.matchedBy]), [[first.id, ['Same job link']]])
+  assert.equal((await api.get('/api/v1/jobs/check?jobId=GX1001')).json.tracked, true)
+  assert.equal((await api.get('/api/v1/jobs/check?link=https://nowhere.example/x')).json.tracked, false)
+  assert.equal((await api.get('/api/v1/jobs/check')).status, 400)
+  const all = (await api.get('/api/v1/jobs')).json.jobs
+  assert.equal(all.length, 5)
+  assert.ok(all.every((j, i) => i === 0 || all[i - 1].createdAt >= j.createdAt))
+
+  // Never deleting, and unknown addresses say so.
+  const del = await api.del(`/api/v1/jobs/${first.id}`)
+  assert.equal(del.status, 405)
+  assert.match(del.json.error, /can't be deleted/)
+  assert.equal(await count(), 5)
+  assert.equal((await api.get('/api/v1/nothing')).status, 404)
+
+  // Someone else's key never reaches your jobs.
+  const bob = await s.user('bob@example.com')
+  const bobApi = apiClient(s, (await createKey(bob)).json.key)
+  assert.deepEqual((await bobApi.get('/api/v1/jobs')).json.jobs, [])
+  assert.equal((await bobApi.get(`/api/v1/jobs/${first.id}`)).status, 404)
+  assert.equal((await bobApi.patch(`/api/v1/jobs/${first.id}`, { notes: 'mine now' })).status, 404)
+  assert.equal((await bobApi.post('/api/v1/jobs', { jobLink: 'https://acme.example/jobs/1' })).json.result, 'created')
+  assert.equal(await count(), 5)
+})
+
+test('migration 12: an existing database keeps everything and starts with no API keys', async (t) => {
+  const db = fileDatabase(t)
+  await versionNineDatabase(db)
+  const raw = db.raw()
+  const usersBefore = (await raw.execute('SELECT id, email, username FROM users ORDER BY id')).rows.map((r) => Object.values(r))
+  await db.open().init()
+  assert.equal(String((await raw.execute("SELECT value FROM meta WHERE key = 'schemaVersion'")).rows[0].value), String(MIGRATIONS.length))
+  assert.deepEqual((await raw.execute('SELECT id, email, username FROM users ORDER BY id')).rows.map((r) => Object.values(r)), usersBefore)
+  assert.equal(Number((await raw.execute('SELECT count(*) AS n FROM api_keys')).rows[0].n), 0)
+})

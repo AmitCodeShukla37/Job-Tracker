@@ -15,6 +15,7 @@ Track your job applications and referrals, together with the people you follow. 
 - **Messages**: chat with anyone you follow or who follows you, and see whether they're **online**. Messages and files are stored encrypted.
 - **Notifications**: a bell (top right) for new messages, follow requests and accepted requests, and an email when a message arrives while you're away.
 - **Suggested for you**: a few people to follow on your Dashboard and the People page, so newcomers can find people without knowing their username.
+- **API keys**: let your own scripts add and update your applications (`/api/v1`), from a terminal or a Python script, without opening ReferBuddy.
 - **Light or dark**: choose Light, Dark or Automatic (follows your device) in the account menu or Account → Appearance. The choice is saved in this browser.
 - **Admin mode** for the site owner: add and delete users, reset passwords, open or close sign-ups.
 - **Backup**: export JSON or CSV, import or merge a JSON backup.
@@ -69,6 +70,33 @@ Track your job applications and referrals, together with the people you follow. 
 - Never suggested: you, people you already follow or have asked to follow, people asking to follow you, and anyone either of you has blocked.
 - Suggestions show only what anyone could already find by searching (name, username, company, role, college, photo). Who follows whom stays private.
 - **Account → Suggestions → Suggest me to others** (on to begin with): turn it off and you're never suggested to anyone. People can still find you by search.
+
+## API keys and the API
+
+- **Account → API keys** creates a key for your own scripts. Give it a name, choose **Read and write** (list, add and update jobs) or **Read only** (list and check), and when it expires: 30 days, 90 days, 1 year or never. Up to 10 keys each.
+- The key is shown **once**, with **Copy** and **Download** (a text file with the key and ready-to-run examples). ReferBuddy keeps only a fingerprint of it, made with a key from the pepper, so a leaked database can't be used to call the API. The list shows each key's name, last 4 characters, and when it was made, last used and expires. **Delete** stops it at once.
+- A key reaches **only your own jobs and statuses**: never messages, people, follows or account settings, and it can't delete jobs. It isn't a session, and a session cookie doesn't open the API. While an admin-reset password waits to be changed, your keys wait too.
+- Send it with every request as `Authorization: Bearer <key>`, with JSON bodies (`Content-Type: application/json`):
+
+  | Request | What it does |
+  |---|---|
+  | `GET /api/v1/jobs` | Your jobs, newest first. `?status=Rejected` for one status. |
+  | `GET /api/v1/jobs/check?link=…` | "Already applied?" (also `?jobId=`, or `?company=&role=`): `tracked`, and the matching jobs. |
+  | `GET /api/v1/jobs/{id}` | One job. |
+  | `POST /api/v1/jobs` | Add a job, or up to 50 as `{ "jobs": [ … ] }` (all or nothing). |
+  | `PATCH /api/v1/jobs/{id}` | Change some fields, e.g. `{ "status": "Got referral" }`. |
+  | `GET /api/v1/statuses` | Your statuses. |
+
+- A job's fields: `company`, `role`, `jobId`, `jobLink`, `location`, `source`, `referrer`, `referrerLinkedIn`, `notes`, `appliedOn` (`2026-12-17`; today if left out) and `status` (its name in any letter case, or its id; your first status if left out). A job needs a company, role, job ID or link. Unknown fields are refused, so a typo doesn't go unnoticed.
+- **Duplicates**: a job you already track (the same link, ignoring tracking parameters, or job ID; or the same company and role when one of the two has no link or job ID) isn't added again. The reply is `"result": "duplicate"` with the job you have. Send `"onDuplicate": "update"` to update that job with the fields sent instead, or `"add"` to add it anyway.
+- A new status from the API goes into the job's history, as in the app, and followers see API-added jobs like any other. An open ReferBuddy tab shows them when you switch back to it.
+- 60 requests a minute per key (`429` with `Retry-After` beyond that). Errors come back as `{ "error": "…" }` with a status code.
+
+```bash
+curl -X POST https://<your-site>/api/v1/jobs \
+  -H "Authorization: Bearer rb_..." -H "Content-Type: application/json" \
+  -d '{"company": "Acme", "role": "Software Engineer", "jobLink": "https://acme.example/jobs/123", "status": "Directly applied"}'
+```
 
 ## Online status
 
@@ -217,13 +245,14 @@ server/
   index.js         runs it on your computer (Vite middleware in dev, dist/ in production)
   app.js           API: accounts, sessions, data, people (search, profiles, photos, follows, blocks, suggestions), messages, notifications, online status, admin; security headers and guards
   db.js            SQLite (libSQL) schema, migrations and every query (all scoped by user)
-  crypto.js        encryption at rest for messages and files (AES-256-GCM, key from the pepper)
+  crypto.js        encryption at rest for messages and files (AES-256-GCM, key from the pepper); API key fingerprints
   bloom.js         the Bloom filter in front of username lookups
   password.js      Argon2id hashing with salt + pepper; temporary passwords
   set-password.js  "npm run set-password" / "set-password:vercel" (the admin login)
   config.js        settings, .env, pepper, Turso and email handling
   mail.js          sending email (SMTP), and the confirmation and away emails
   suggest.js       picking "Suggested for you"
+  jobs-api.js      the API for scripts (/api/v1): checking what's sent, status names, duplicates
 src/
   lib/             shared logic (usernames and names, duplicate matching, referrers, statuses, jobs, profile stats, import/export)
   backends/api.js  browser side of the API

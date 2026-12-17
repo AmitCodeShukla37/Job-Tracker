@@ -2252,6 +2252,93 @@ button.chip:hover {
   font-size: 22px;
 }
 
+/* ---------- API keys (Account) ---------- */
+.api-key-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.api-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.api-key-main {
+  min-width: 0;
+}
+.api-key-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0 0 2px;
+  overflow-wrap: anywhere;
+}
+.api-key .field-hint {
+  margin: 0;
+}
+.tag-expired {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.api-key-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+.api-key-form .btn-row {
+  grid-column: 1 / -1;
+}
+.api-guide {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.api-guide > summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.api-guide p {
+  margin: 8px 0;
+}
+.api-endpoints {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.api-endpoints dt {
+  font-weight: 600;
+}
+.api-endpoints dd {
+  margin: 2px 0 0;
+  color: var(--text-2);
+}
+.api-example .field-label {
+  margin: 0;
+}
+.code-block {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  overflow-x: auto;
+  white-space: pre;
+}
+.code-block code {
+  font-size: 12.5px;
+}
+
 /* ---------- Small screens ---------- */
 @media (max-width: 760px) {
   .hide-sm {

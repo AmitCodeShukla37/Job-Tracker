@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
-import { STATUS_LABEL_MAX, oversizedJobProblem, sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
+import { STATUS_LABEL_MAX, editJob, oversizedJobProblem, sanitizeJob, sanitizeStatus } from '../src/lib/jobs.js'
 import {
   AVATAR_MAX,
   AVATAR_TYPES,
@@ -30,7 +30,24 @@ import {
 } from '../src/lib/chat.js'
 import { createUsernameIndex } from './bloom.js'
 import { pepperFingerprint } from './config.js'
-import { createMessageBox } from './crypto.js'
+import { apiKeyHash, apiKeyHashKey, createMessageBox } from './crypto.js'
+import {
+  API_BATCH_MAX,
+  API_KEYS_MAX,
+  API_KEY_DAYS,
+  API_KEY_FORMAT,
+  API_KEY_NAME_MAX,
+  API_KEY_PREFIX,
+  ON_DUPLICATE,
+  apiJob,
+  findDuplicate,
+  hasIdentity,
+  newJobFrom,
+  readJobFields,
+  resolveStatus,
+  similarJobs,
+  unknownStatusProblem,
+} from './jobs-api.js'
 import { awayEmail, verifyEmail } from './mail.js'
 import { PASSWORD_MAX, hashPassword, needsRehash, passwordProblem, temporaryPassword, verifyPassword } from './password.js'
 import { pickSuggestions } from './suggest.js'
@@ -274,6 +291,8 @@ export function createApp({
     usernameCheck: { windowMs: 10 * MINUTE, max: 200 }, // username availability checks per address
     verifyEmail: { windowMs: 60 * MINUTE, max: 5 }, // confirmation emails asked for per user
     verifyLink: { windowMs: 10 * MINUTE, max: 30 }, // confirmation links tried per address
+    api: { windowMs: MINUTE, max: 60 }, // requests per API key
+    apiKey: { windowMs: 60 * MINUTE, max: 20 }, // API keys created per user
     ...limits,
   }
   const app = express()
@@ -685,6 +704,167 @@ export function createApp({
     res.json({ emailed: await sendAwayEmails() })
   })
 
+  // ---------- the API for your own scripts: /api/v1 with "Authorization: Bearer <API key>" ----------
+  // Only your own jobs and statuses: list, check, add and update, never delete. A key is never a session and a
+  // session cookie is never accepted here, so a key can't reach messages, people or account settings.
+  let apiKeyKey = null
+  let apiKeyPepper = null
+  /** The fingerprint the database keeps for an API key (crypto.js apiKeyHash, keyed from the pepper). */
+  async function fingerprintApiKey(apiKey) {
+    const pepper = await pepperForUse('API keys cannot be checked')
+    if (!apiKeyPepper?.equals(pepper)) [apiKeyKey, apiKeyPepper] = [apiKeyHashKey(pepper), pepper]
+    return apiKeyHash(apiKeyKey, apiKey)
+  }
+
+  const v1 = express.Router()
+  v1.use(async (req, res, next) => {
+    const given = /^Bearer\s+(\S+)\s*$/i.exec(req.get('authorization') || '')?.[1] ?? ''
+    if (!given) {
+      throw new HttpError(401, 'Send your API key in the Authorization header: "Authorization: Bearer rb_...". Create one in Account → API keys.')
+    }
+    const t = now()
+    const found = API_KEY_FORMAT.test(given) ? await repo.apiKeyUser(await fingerprintApiKey(given), iso(t)) : null
+    if (!found) throw new HttpError(401, "This API key isn't valid: it may have expired or been deleted. Create a new one in Account → API keys.")
+    if (found.user.mustChangePassword) {
+      throw new HttpError(403, 'Sign in to ReferBuddy and choose a new password first. Your API keys work again after that.')
+    }
+    await countAttempt(res, `api:${found.key.id}`, limit.api, t)
+    if (req.method !== 'GET' && req.method !== 'HEAD' && found.key.access !== 'write') {
+      throw new HttpError(403, 'This API key is read-only. Create a "Read and write" key to add or update jobs.')
+    }
+    if (!(t - Date.parse(found.key.lastUsedAt) < MINUTE)) {
+      // When it was last used, for Account → API keys: at most about once a minute, and never failing the request.
+      await repo.touchApiKey(found.key.id, iso(t), iso(t - MINUTE)).catch((err) => console.error('Could not record when an API key was used:', err))
+    }
+    req.user = found.user
+    next()
+  })
+
+  const myJobs = async (userId) => {
+    const state = await repo.readState(userId)
+    return { ...state, statusById: new Map(state.statuses.map((s) => [s.id, s])) }
+  }
+  const noJob = () => new HttpError(404, 'You have no job with this id.')
+
+  v1.get('/statuses', async (req, res) => {
+    res.json({ statuses: (await repo.readState(req.user.id)).statuses })
+  })
+
+  /** Your jobs, newest first; ?status=<label or id> for those in one status. */
+  v1.get('/jobs', async (req, res) => {
+    const { statuses, jobs, statusById } = await myJobs(req.user.id)
+    let list = jobs
+    const wanted = typeof req.query.status === 'string' ? req.query.status : ''
+    if (wanted.trim()) {
+      const status = resolveStatus(statuses, wanted)
+      if (!status) throw new HttpError(400, unknownStatusProblem(wanted, statuses))
+      list = list.filter((j) => j.status === status.id)
+    }
+    list = [...list].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    res.json({ jobs: list.map((j) => apiJob(j, statusById)) })
+  })
+
+  /**
+   * "Already applied?": ?link=, ?jobId=, or ?company=&role=. tracked: whether adding it would be skipped as a
+   * duplicate; matches: every job that looks like it, strongest first.
+   */
+  v1.get('/jobs/check', async (req, res) => {
+    const param = (k) => (typeof req.query[k] === 'string' ? req.query[k].trim().slice(0, 2048) : '')
+    const query = { jobLink: param('link') || param('jobLink'), jobId: param('jobId'), company: param('company'), role: param('role') }
+    if (!query.jobLink && !query.jobId && !(query.company && query.role)) {
+      throw new HttpError(400, 'Give a link, a jobId, or a company and role, e.g. /api/v1/jobs/check?link=https://...')
+    }
+    const { jobs, statusById } = await myJobs(req.user.id)
+    res.json({
+      tracked: Boolean(findDuplicate(jobs, query)),
+      matches: similarJobs(jobs, query).map(({ job, matchedBy }) => ({ job: apiJob(job, statusById), matchedBy })),
+    })
+  })
+
+  v1.get('/jobs/:id', async (req, res) => {
+    const { jobs, statusById } = await myJobs(req.user.id)
+    const job = jobs.find((j) => j.id === req.params.id)
+    if (!job) throw noJob()
+    res.json({ job: apiJob(job, statusById) })
+  })
+
+  /**
+   * Add a job ({ ...fields }) or several ({ jobs: [...] }), in one go: all or nothing. A job you already track
+   * (findDuplicate) is skipped and returned, unless onDuplicate is "update" (the fields sent overwrite its own)
+   * or "add" (added anyway). Each result: { result: 'created' | 'duplicate' | 'updated', job, matchedBy? }.
+   */
+  v1.post('/jobs', async (req, res) => {
+    const body = req.body
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, 'Send a job as a JSON object, or several as { "jobs": [ ... ] }.')
+    }
+    const { onDuplicate = 'skip', jobs: many, ...single } = body
+    if (!ON_DUPLICATE.includes(onDuplicate)) throw new HttpError(400, '"onDuplicate" must be "skip", "update" or "add".')
+    const batch = many !== undefined
+    if (batch && (!Array.isArray(many) || Object.keys(single).length)) {
+      throw new HttpError(400, 'Send either one job, or { "jobs": [ ... ] } with nothing else beside it but "onDuplicate".')
+    }
+    const inputs = batch ? many : [single]
+    if (!inputs.length) throw new HttpError(400, 'There are no jobs in "jobs".')
+    if (inputs.length > API_BATCH_MAX) throw new HttpError(413, `Send at most ${API_BATCH_MAX} jobs per request.`)
+
+    const { statuses, jobs, statusById } = await myJobs(req.user.id)
+    const at = iso(now())
+    const which = (i) => (batch ? `Job ${i + 1}: ` : '')
+    const sent = inputs.map((raw, i) => {
+      const { fields, problem } = readJobFields(raw, statuses)
+      if (problem) throw new HttpError(400, which(i) + problem)
+      return fields
+    })
+    const known = [...jobs] // grows as this request adds and updates, so one batch can't add the same job twice
+    const changed = new Map()
+    const results = sent.map((fields, i) => {
+      const job = newJobFrom(fields, statuses, statusById, at)
+      const duplicate = onDuplicate === 'add' ? null : findDuplicate(known, job)
+      if (!duplicate) {
+        known.push(job)
+        changed.set(job.id, job)
+        return { result: 'created', job }
+      }
+      if (onDuplicate === 'skip') return { result: 'duplicate', job: duplicate.job, matchedBy: duplicate.matchedBy }
+      const updated = editJob(duplicate.job, fields, statusById, at)
+      const problem = oversizedJobProblem(updated)
+      if (problem) throw new HttpError(400, which(i) + problem)
+      known[known.indexOf(duplicate.job)] = updated
+      changed.set(updated.id, updated)
+      return { result: 'updated', job: updated, matchedBy: duplicate.matchedBy }
+    })
+    if (changed.size) await repo.applyChanges(req.user.id, { upsert: [...changed.values()] })
+
+    const out = results.map((r) => ({ ...r, job: apiJob(r.job, statusById) }))
+    const anyCreated = out.some((r) => r.result === 'created')
+    res.status(anyCreated ? 201 : 200).json(batch ? { results: out } : out[0])
+  })
+
+  /** Change some of a job's fields; a new status is added to its history, as in the app. */
+  v1.patch('/jobs/:id', async (req, res) => {
+    const { statuses, jobs, statusById } = await myJobs(req.user.id)
+    const job = jobs.find((j) => j.id === req.params.id)
+    if (!job) throw noJob()
+    const { fields, problem } = readJobFields(req.body, statuses, { partial: true })
+    if (problem) throw new HttpError(400, problem)
+    if (!Object.keys(fields).length) throw new HttpError(400, 'Send at least one field to change.')
+    const updated = editJob(job, fields, statusById, iso(now()))
+    if (!hasIdentity(updated)) throw new HttpError(400, 'A job needs a company, role, jobId or jobLink.')
+    const tooLong = oversizedJobProblem(updated)
+    if (tooLong) throw new HttpError(400, tooLong)
+    await repo.applyChanges(req.user.id, { upsert: [updated] })
+    res.json({ job: apiJob(updated, statusById) })
+  })
+
+  v1.delete('/jobs/:id', () => {
+    throw new HttpError(405, "Jobs can't be deleted through the API. Delete them in ReferBuddy.")
+  })
+  v1.use(() => {
+    throw new HttpError(404, 'No such API endpoint. See Account → API keys → "How to use the API" for the list.')
+  })
+  api.use('/v1', v1)
+
   // ---------- everything below requires a session ----------
   api.use(async (req, res, next) => {
     const user = await currentUser(req)
@@ -794,6 +974,44 @@ export function createApp({
     if (typeof req.body?.show !== 'boolean') throw new HttpError(400, 'Invalid request.')
     await repo.setSuggestMe(req.user.id, req.body.show)
     res.json({ suggestMe: req.body.show })
+  })
+
+  // ---------- API keys, for your own scripts (/api/v1 above) ----------
+  /** Your keys: names, last 4 characters and dates, never the keys themselves (the server doesn't keep them). */
+  api.get('/account/api-keys', async (req, res) => {
+    res.json({ keys: await repo.listApiKeys(req.user.id), max: API_KEYS_MAX })
+  })
+
+  /** Create a key: { name, access: 'read' | 'write', days: 30 | 90 | 365 | null (never expires) }. This reply is the only time it is shown. */
+  api.post('/account/api-keys', async (req, res) => {
+    const { name: rawName, access, days } = req.body ?? {}
+    const name = typeof rawName === 'string' ? rawName.normalize('NFKC').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim() : ''
+    if (!name) throw new HttpError(400, 'Give the key a name, such as "Laptop script".', { field: 'name' })
+    if ([...name].length > API_KEY_NAME_MAX) throw new HttpError(400, `Keep the name to ${API_KEY_NAME_MAX} characters.`, { field: 'name' })
+    if ((access !== 'read' && access !== 'write') || !(days === null || API_KEY_DAYS.includes(days))) throw new HttpError(400, 'Invalid request.')
+    const t = now()
+    await countAttempt(res, `api-key:${req.user.id}`, limit.apiKey, t)
+    const apiKey = API_KEY_PREFIX + randomBytes(32).toString('base64url')
+    const created = await repo.createApiKey({
+      userId: req.user.id,
+      name,
+      keyHash: await fingerprintApiKey(apiKey),
+      hint: apiKey.slice(-4),
+      access,
+      createdAt: iso(t),
+      expiresAt: days === null ? null : iso(t + days * DAY),
+      max: API_KEYS_MAX,
+    })
+    if (!created) throw new HttpError(409, `You have ${API_KEYS_MAX} API keys, the most you can have. Delete one you no longer use first.`)
+    res.status(201).json({ key: apiKey, apiKey: created })
+  })
+
+  /** Delete a key: scripts using it stop working at once. */
+  api.delete('/account/api-keys/:id', async (req, res) => {
+    const id = Number(req.params.id)
+    if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'Invalid request.')
+    if (!(await repo.deleteApiKey(req.user.id, id))) throw new HttpError(404, 'You have no such API key.')
+    res.json({ deleted: true })
   })
 
   // ---------- notifications (the bell) ----------

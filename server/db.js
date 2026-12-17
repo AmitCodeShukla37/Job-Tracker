@@ -337,6 +337,25 @@ export const MIGRATIONS = [
     // Who might get an away-email: only people who want one and confirmed their address.
     'CREATE INDEX users_away ON users (last_seen_at) WHERE notify_email = 1 AND email_verified IS NOT NULL',
   ],
+  // 12: API keys, for your own scripts to read and add your jobs (/api/v1). Only adds a table, so nothing stored
+  // before changes. A key is kept only as a fingerprint keyed from the pepper (crypto.js apiKeyHash), never the
+  // key itself; `hint` is its last 4 characters, to tell keys apart. access: 'read' or 'write' (list, add and
+  // update jobs; never delete). expires_at: null for a key that doesn't expire.
+  [
+    "INSERT INTO meta (key, value) VALUES ('migration:12', datetime('now'))",
+    `CREATE TABLE api_keys (
+       id           INTEGER PRIMARY KEY AUTOINCREMENT,
+       user_id      INTEGER NOT NULL,
+       name         TEXT NOT NULL,
+       key_hash     TEXT NOT NULL UNIQUE,
+       hint         TEXT NOT NULL,
+       access       TEXT NOT NULL CHECK (access IN ('read', 'write')),
+       created_at   TEXT NOT NULL,
+       expires_at   TEXT,
+       last_used_at TEXT
+     ) STRICT`,
+    'CREATE INDEX api_keys_user ON api_keys (user_id)',
+  ],
 ]
 
 // Two people may message each other while one follows the other (accepted) and neither has blocked
@@ -530,6 +549,19 @@ function rowToJob(row) {
   }
   if (!Array.isArray(job.history)) job.history = []
   return job
+}
+
+const textOrNull = (v) => (v == null ? null : String(v))
+function rowToApiKey(row) {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    hint: String(row.hint),
+    access: String(row.access),
+    createdAt: String(row.created_at),
+    expiresAt: textOrNull(row.expires_at),
+    lastUsedAt: textOrNull(row.last_used_at),
+  }
 }
 
 function jobToRow(userId, job) {
@@ -1032,6 +1064,7 @@ export function openDatabase({ url, authToken, remote = false, file }) {
             { sql: 'DELETE FROM avatars WHERE user_id = ?', args: [userId] },
             { sql: 'DELETE FROM suggestion_hides WHERE user_id = ? OR other_id = ?', args: [userId, userId] },
             { sql: 'DELETE FROM email_tokens WHERE user_id = ?', args: [userId] },
+            { sql: 'DELETE FROM api_keys WHERE user_id = ?', args: [userId] },
             { sql: 'DELETE FROM users WHERE id = ?', args: [userId] },
             BUMP_USERNAMES,
           ],
@@ -1574,6 +1607,61 @@ export function openDatabase({ url, authToken, remote = false, file }) {
         )
         return updated.rows[0] ? String(updated.rows[0].email) : null
       }),
+
+    // ----- API keys (for /api/v1): stored only as fingerprints, see migration 12 -----
+    /** Your keys, newest first: [{ id, name, hint, access, createdAt, expiresAt, lastUsedAt }]. Never the key. */
+    listApiKeys: (userId) =>
+      run(async () =>
+        (
+          await client.execute({
+            sql: 'SELECT id, name, hint, access, created_at, expires_at, last_used_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC, id DESC',
+            args: [userId],
+          })
+        ).rows.map(rowToApiKey),
+      ),
+
+    /** Add a key unless the user already has `max` (expired ones count until deleted). Returns it, or null at the limit. */
+    createApiKey: ({ userId, name, keyHash, hint, access, createdAt, expiresAt, max }) =>
+      run(async () => {
+        const { rows } = await client.execute({
+          sql: `INSERT INTO api_keys (user_id, name, key_hash, hint, access, created_at, expires_at)
+                SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM api_keys WHERE user_id = ?) < ?
+                RETURNING id, name, hint, access, created_at, expires_at, last_used_at`,
+          args: [userId, name, keyHash, hint, access, createdAt, expiresAt, userId, max],
+        })
+        return rows[0] ? rowToApiKey(rows[0]) : null
+      }),
+
+    /** Delete (revoke) one of your keys; false if you have no such key. */
+    deleteApiKey: (userId, keyId) =>
+      run(async () => (await client.execute({ sql: 'DELETE FROM api_keys WHERE id = ? AND user_id = ?', args: [keyId, userId] })).rowsAffected === 1),
+
+    /** The key with this fingerprint and its owner, if it hasn't expired: { key, user }, or null. */
+    apiKeyUser: (keyHash, now) =>
+      run(async () => {
+        const row = await one(
+          `SELECT k.id AS key_id, k.name AS key_name, k.hint AS key_hint, k.access AS key_access, k.created_at AS key_created_at,
+                  k.expires_at AS key_expires_at, k.last_used_at AS key_last_used_at, ${USER_COLUMN_NAMES.map((c) => `u.${c}`).join(', ')}
+           FROM api_keys k JOIN users u ON u.id = k.user_id
+           WHERE k.key_hash = ? AND (k.expires_at IS NULL OR k.expires_at > ?)`,
+          [keyHash, now],
+        )
+        if (!row) return null
+        const key = rowToApiKey({
+          id: row.key_id, name: row.key_name, hint: row.key_hint, access: row.key_access,
+          created_at: row.key_created_at, expires_at: row.key_expires_at, last_used_at: row.key_last_used_at,
+        })
+        return { key, user: rowToUser(row) }
+      }),
+
+    /** Note that a key was used: at most once per minute or so (only if it was last noted at or before `before`). */
+    touchApiKey: (keyId, at, before) =>
+      run(() =>
+        client.execute({
+          sql: 'UPDATE api_keys SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)',
+          args: [at, keyId, before],
+        }),
+      ),
 
     // ----- messages -----
     /** May a and b message each other right now? */
